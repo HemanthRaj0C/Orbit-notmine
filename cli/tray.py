@@ -10,9 +10,8 @@ battery report, shadow mode toggle, daemon restart, logs, and quit.
 Compatibility:
   • GNOME            — requires appindicatorsupport extension
   • KDE Plasma 5/6   — AppIndicator / StatusNotifierItem supported natively
-  • XFCE / MATE      — AppIndicator / StatusNotifierItem supported natively
+  • XFCE / Kali      — AppIndicator / Gtk.StatusIcon with full terminal support
   • Hyprland / Sway  — via waybar/tray or swaybar tray module
-  • Kali Linux       — AppIndicator3 / Gtk.StatusIcon fallback
 
 Run directly (for testing):
     python cli/tray.py --db data/runtime/sandbox.db
@@ -45,8 +44,14 @@ _ICON_THROTTLE = "powerlayer-throttle"
 _ICON_FALLBACK = "battery-good-symbolic"
 
 
-def _icon(name: str) -> str:
-    """Return icon name if its PNG exists in _ICON_DIR, else system fallback."""
+def _icon_path(name: str) -> Path:
+    """Return Path to PNG file if exists, else None."""
+    p = _ICON_DIR / f"{name}.png"
+    return p if p.exists() else None
+
+
+def _icon_name_or_fallback(name: str) -> str:
+    """Return icon bare name if PNG exists, else system fallback icon name."""
     if (_ICON_DIR / f"{name}.png").exists():
         return name
     return _ICON_FALLBACK
@@ -62,7 +67,6 @@ except Exception:
     _GTK = False
 
 try:
-    # Try standard AppIndicator3 first, then AyatanaAppIndicator3
     try:
         gi.require_version("AppIndicator3", "0.1")
         from gi.repository import AppIndicator3
@@ -112,19 +116,43 @@ def _send_desktop_notify(title: str, body: str, urgency: str = "normal") -> None
 
 
 def _launch_terminal(cmd: str) -> None:
-    """Launch a terminal emulator running cmd in bash."""
+    """
+    Launch a terminal emulator running cmd in bash.
+    Supports Kali (xfce4-terminal, x-terminal-emulator), Ubuntu, Fedora, KDE, etc.
+    """
     bash_cmd = f"{cmd}; echo; read -p 'Press Enter to exit...' dummy"
-    for term in ["kitty", "alacritty", "foot", "gnome-terminal", "konsole", "xterm"]:
-        if not shutil.which(term):
+    
+    # Complete list of terminals across distros including Kali, Debian, Fedora, Arch
+    terms = [
+        "x-terminal-emulator",
+        "xfce4-terminal",
+        "gnome-terminal",
+        "konsole",
+        "qterminal",
+        "mate-terminal",
+        "tilix",
+        "kitty",
+        "alacritty",
+        "foot",
+        "xterm",
+    ]
+    
+    for term in terms:
+        term_path = shutil.which(term)
+        if not term_path:
             continue
         try:
             if term in ("gnome-terminal", "konsole"):
-                subprocess.Popen([term, "--", "bash", "-c", bash_cmd])
+                subprocess.Popen([term_path, "--", "bash", "-c", bash_cmd])
+            elif term == "xfce4-terminal":
+                subprocess.Popen([term_path, "-e", f"bash -c \"{bash_cmd}\""])
             else:
-                subprocess.Popen([term, "-e", "bash", "-c", bash_cmd])
+                subprocess.Popen([term_path, "-e", "bash", "-c", bash_cmd])
+            logger.info("Launched terminal using %s", term)
             return
         except Exception as exc:
             logger.warning("Failed to launch terminal %s: %s", term, exc)
+            
     logger.warning("No working terminal found to run: %s", cmd)
 
 
@@ -204,7 +232,7 @@ class StatusReader(threading.Thread):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Orbit Tray Application (GTK3 / AppIndicator3)
+# Orbit Tray Application (GTK3 / AppIndicator3 / StatusIcon)
 # ─────────────────────────────────────────────────────────────────────────────
 
 class OrbitTrayApp:
@@ -241,17 +269,26 @@ class OrbitTrayApp:
         self._build()
 
     def _build(self) -> None:
+        png = _icon_path(_ICON_IDLE)
+
         if not self._use_status_icon:
+            icon_name = _icon_name_or_fallback(_ICON_IDLE)
             self._indicator = AppIndicator3.Indicator.new(
                 "orbit",
-                _icon(_ICON_IDLE),
+                icon_name,
                 AppIndicator3.IndicatorCategory.APPLICATION_STATUS,
             )
-            self._indicator.set_icon_theme_path(_ICON_DIR_STR)
+            if png:
+                self._indicator.set_icon_full(str(png), "Orbit")
+            else:
+                self._indicator.set_icon_theme_path(_ICON_DIR_STR)
             self._indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
             self._indicator.set_title("Orbit")
         else:
-            self._status_icon = Gtk.StatusIcon.new_from_icon_name(_ICON_FALLBACK)
+            if png:
+                self._status_icon = Gtk.StatusIcon.new_from_file(str(png))
+            else:
+                self._status_icon = Gtk.StatusIcon.new_from_icon_name(_ICON_FALLBACK)
             self._status_icon.set_tooltip_text("Orbit — Battery Manager")
             self._status_icon.connect("popup-menu", self._on_status_icon_popup)
             self._status_icon.connect("activate",   self._on_status_icon_activate)
@@ -390,7 +427,7 @@ class OrbitTrayApp:
             icon_name = _ICON_IDLE
             self._lbl_status.set_label("⚡ Orbit — Idle / No DB")
 
-        icon = _icon(icon_name)
+        png = _icon_path(icon_name)
 
         # Battery & proc info
         bat = st.get("battery_pct")
@@ -406,7 +443,15 @@ class OrbitTrayApp:
 
         # Update tray icon
         if not self._use_status_icon and _APPINDICATOR:
-            self._indicator.set_icon_full(icon, "Orbit status icon")
+            if png:
+                self._indicator.set_icon_full(str(png), "Orbit status icon")
+            else:
+                self._indicator.set_icon_full(_icon_name_or_fallback(icon_name), "Orbit status icon")
+        elif self._use_status_icon:
+            if png:
+                self._status_icon.set_from_file(str(png))
+            else:
+                self._status_icon.set_from_icon_name(_ICON_FALLBACK)
 
         return True
 
