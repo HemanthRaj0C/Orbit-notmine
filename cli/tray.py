@@ -7,11 +7,8 @@ Shows a system-tray icon that lets the user see Orbit's battery status at a
 glance and access quick actions from a dropdown menu — status dashboard,
 battery report, shadow mode toggle, daemon restart, logs, and quit.
 
-Compatibility:
-  • GNOME            — requires appindicatorsupport extension
-  • KDE Plasma 5/6   — AppIndicator / StatusNotifierItem supported natively
-  • XFCE / Kali      — AppIndicator / Gtk.StatusIcon with full terminal support
-  • Hyprland / Sway  — via waybar/tray or swaybar tray module
+Writes comprehensive diagnostic logs to:
+    data/runtime/tray_debug.log
 
 Run directly (for testing):
     python cli/tray.py --db data/runtime/sandbox.db
@@ -27,13 +24,33 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
-
-logger = logging.getLogger(__name__)
 
 # ── Project root ───────────────────────────────────────────────────────────────
 _HERE         = Path(__file__).resolve().parent
 _PROJECT_ROOT = _HERE.parent
+_LOG_DIR      = _PROJECT_ROOT / "data" / "runtime"
+_LOG_DIR.mkdir(parents=True, exist_ok=True)
+_DEBUG_LOG    = _LOG_DIR / "tray_debug.log"
+
+# ── Configure Logging ──────────────────────────────────────────────────────────
+logger = logging.getLogger("orbit_tray")
+logger.setLevel(logging.DEBUG)
+
+# File handler (writes detailed diagnostic log)
+file_handler = logging.FileHandler(_DEBUG_LOG, mode="a", encoding="utf-8")
+file_handler.setLevel(logging.DEBUG)
+file_formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+file_handler.setFormatter(file_formatter)
+logger.addHandler(file_handler)
+
+# Console handler
+console_handler = logging.StreamHandler(sys.stderr)
+console_handler.setLevel(logging.INFO)
+console_handler.setFormatter(file_formatter)
+logger.addHandler(console_handler)
+
 
 # ── Icon configuration ─────────────────────────────────────────────────────────
 _ICON_DIR      = _PROJECT_ROOT / "assets" / "icons"
@@ -44,7 +61,7 @@ _ICON_THROTTLE = "powerlayer-throttle"
 _ICON_FALLBACK = "battery-good-symbolic"
 
 
-def _icon_path(name: str) -> Path:
+def _icon_path(name: str) -> Path | None:
     """Return Path to PNG file if exists, else None."""
     p = _ICON_DIR / f"{name}.png"
     return p if p.exists() else None
@@ -63,36 +80,86 @@ try:
     gi.require_version("Gtk", "3.0")
     from gi.repository import Gtk, GLib
     _GTK = True
-except Exception:
+    logger.debug("GTK 3.0 successfully imported via PyGObject.")
+except Exception as exc:
     _GTK = False
+    logger.error("Failed to import GTK 3.0: %s", exc)
 
 try:
     try:
         gi.require_version("AppIndicator3", "0.1")
         from gi.repository import AppIndicator3
         _APPINDICATOR = True
+        logger.debug("AppIndicator3 0.1 successfully imported.")
     except Exception:
         gi.require_version("AyatanaAppIndicator3", "0.1")
         from gi.repository import AyatanaAppIndicator3 as AppIndicator3
         _APPINDICATOR = True
-except Exception:
+        logger.debug("AyatanaAppIndicator3 0.1 successfully imported.")
+except Exception as exc:
     _APPINDICATOR = False
+    logger.debug("AppIndicator3 not available: %s", exc)
 
 try:
     gi.require_version("Notify", "0.7")
     from gi.repository import Notify
     Notify.init("Orbit")
     _NOTIFY = True
-except Exception:
+    logger.debug("libnotify (Notify 0.7) successfully initialized.")
+except Exception as exc:
     _NOTIFY = False
+    logger.debug("Notify 0.7 not available: %s", exc)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Helpers
+# Diagnostic Logger Helpers
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _log_system_diagnostics() -> None:
+    """Log environment, OS, display, and available terminal emulators."""
+    logger.info("═" * 60)
+    logger.info(" Orbit Tray Indicator Diagnostic Session Started")
+    logger.info("═" * 60)
+    logger.info("Python Executable : %s", sys.executable)
+    logger.info("Python Version    : %s", sys.version.replace("\n", " "))
+    logger.info("Project Root      : %s", _PROJECT_ROOT)
+    logger.info("Debug Log File    : %s", _DEBUG_LOG)
+    logger.info("DISPLAY           : %s", os.environ.get("DISPLAY", "<unset>"))
+    logger.info("WAYLAND_DISPLAY   : %s", os.environ.get("WAYLAND_DISPLAY", "<unset>"))
+    logger.info("DESKTOP_SESSION   : %s", os.environ.get("DESKTOP_SESSION", "<unset>"))
+    logger.info("XDG_CURRENT_DESKTOP: %s", os.environ.get("XDG_CURRENT_DESKTOP", "<unset>"))
+    logger.info("DBUS_SESSION_BUS  : %s", os.environ.get("DBUS_SESSION_BUS_ADDRESS", "<unset>"))
+
+    # Icon files check
+    logger.info("── Icon Files Check ──")
+    for name in ["powerlayer-idle.png", "powerlayer-active.png", "powerlayer-throttle.png"]:
+        p = _ICON_DIR / name
+        logger.info("  %-25s : %s", name, "EXISTS (" + str(p) + ")" if p.exists() else "MISSING")
+
+    # Terminal binaries check
+    logger.info("── Terminal Emulators Check ──")
+    candidates = [
+        "x-terminal-emulator", "xfce4-terminal", "gnome-terminal",
+        "konsole", "qterminal", "mate-terminal", "tilix",
+        "kitty", "alacritty", "foot", "xterm"
+    ]
+    found_terms = []
+    for term in candidates:
+        path = shutil.which(term)
+        if path:
+            found_terms.append((term, path))
+            logger.info("  ✓ Found %-20s -> %s", term, path)
+        else:
+            logger.debug("  ✗ Not found: %s", term)
+    if not found_terms:
+        logger.warning("  ⚠️ NO KNOWN TERMINAL EMULATORS FOUND IN PATH!")
+
+    logger.info("═" * 60)
+
 
 def _send_desktop_notify(title: str, body: str, urgency: str = "normal") -> None:
     """Send a desktop notification via Notify or notify-send."""
+    logger.debug("Sending desktop notification: title='%s', body='%s', urgency='%s'", title, body, urgency)
     if _NOTIFY:
         try:
             n = Notify.Notification.new(title, body, "dialog-information")
@@ -104,25 +171,27 @@ def _send_desktop_notify(title: str, body: str, urgency: str = "normal") -> None
             n.set_urgency(urgency_map.get(urgency, Notify.Urgency.NORMAL))
             n.show()
             return
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("libnotify failed: %s", exc)
+
     try:
         subprocess.run(
             ["notify-send", "--urgency", urgency, title, body],
             timeout=3, check=False,
         )
-    except FileNotFoundError:
-        pass
+    except Exception as exc:
+        logger.debug("notify-send failed: %s", exc)
 
 
-def _launch_terminal(cmd: str) -> None:
+def _launch_terminal(cmd: str) -> bool:
     """
     Launch a terminal emulator running cmd in bash.
-    Supports Kali (xfce4-terminal, x-terminal-emulator), Ubuntu, Fedora, KDE, etc.
+    Logs every execution step and traceback to tray_debug.log.
     """
+    logger.info(">>> _launch_terminal requested for command: %s", cmd)
     bash_cmd = f"{cmd}; echo; read -p 'Press Enter to exit...' dummy"
-    
-    # Complete list of terminals across distros including Kali, Debian, Fedora, Arch
+
+    # Supported terminal list across distros (Kali, Debian, Ubuntu, Fedora, KDE, Arch)
     terms = [
         "x-terminal-emulator",
         "xfce4-terminal",
@@ -136,24 +205,37 @@ def _launch_terminal(cmd: str) -> None:
         "foot",
         "xterm",
     ]
-    
+
     for term in terms:
         term_path = shutil.which(term)
         if not term_path:
             continue
-        try:
-            if term in ("gnome-terminal", "konsole"):
-                subprocess.Popen([term_path, "--", "bash", "-c", bash_cmd])
-            elif term == "xfce4-terminal":
-                subprocess.Popen([term_path, "-e", f"bash -c \"{bash_cmd}\""])
-            else:
-                subprocess.Popen([term_path, "-e", "bash", "-c", bash_cmd])
-            logger.info("Launched terminal using %s", term)
-            return
-        except Exception as exc:
-            logger.warning("Failed to launch terminal %s: %s", term, exc)
-            
-    logger.warning("No working terminal found to run: %s", cmd)
+
+        # Build execution variants for the terminal
+        invocations = []
+        if term == "xfce4-terminal":
+            invocations.append([term_path, "-x", "bash", "-c", bash_cmd])
+            invocations.append([term_path, "-e", f"bash -c \"{bash_cmd}\""])
+        elif term in ("gnome-terminal", "konsole"):
+            invocations.append([term_path, "--", "bash", "-c", bash_cmd])
+        elif term == "x-terminal-emulator":
+            invocations.append([term_path, "-e", "bash", "-c", bash_cmd])
+            invocations.append([term_path, "-e", f"bash -c \"{bash_cmd}\""])
+        else:
+            invocations.append([term_path, "-e", "bash", "-c", bash_cmd])
+
+        for args in invocations:
+            try:
+                logger.info("Attempting terminal launch with %s: %s", term, args)
+                proc = subprocess.Popen(args)
+                logger.info("✓ Successfully spawned %s (PID: %d)", term, proc.pid)
+                return True
+            except Exception as exc:
+                logger.warning("Failed launch attempt with %s (%s): %s", term, args, exc)
+
+    logger.error("❌ ALL TERMINAL LAUNCH ATTEMPTS FAILED for command: %s", cmd)
+    _send_desktop_notify("Orbit Tray Error", f"Could not launch terminal for: {cmd}", urgency="critical")
+    return False
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -186,6 +268,7 @@ class StatusReader(threading.Thread):
         self._stop.set()
 
     def run(self) -> None:
+        logger.debug("StatusReader thread started. Monitoring DB: %s", self.db_path)
         while not self._stop.is_set():
             self._poll()
             self._stop.wait(self.POLL_INTERVAL)
@@ -255,8 +338,8 @@ class OrbitTrayApp:
                 with open(config_path) as f:
                     cfg = yaml.safe_load(f) or {}
                 self._shadow_mode = bool(cfg.get("shadow_mode", True))
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug("Error reading config.yaml: %s", e)
 
         if not _GTK:
             logger.error("GTK3 is required for Orbit Tray indicator.")
@@ -264,7 +347,9 @@ class OrbitTrayApp:
 
         self._use_status_icon = not _APPINDICATOR
         if self._use_status_icon:
-            logger.warning("AppIndicator3 unavailable. Using Gtk.StatusIcon fallback.")
+            logger.info("Using Gtk.StatusIcon fallback engine.")
+        else:
+            logger.info("Using AppIndicator3 engine.")
 
         self._build()
 
@@ -280,6 +365,7 @@ class OrbitTrayApp:
             )
             if png:
                 self._indicator.set_icon_full(str(png), "Orbit")
+                logger.debug("AppIndicator set icon full path: %s", png)
             else:
                 self._indicator.set_icon_theme_path(_ICON_DIR_STR)
             self._indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
@@ -287,6 +373,7 @@ class OrbitTrayApp:
         else:
             if png:
                 self._status_icon = Gtk.StatusIcon.new_from_file(str(png))
+                logger.debug("Gtk.StatusIcon set icon file path: %s", png)
             else:
                 self._status_icon = Gtk.StatusIcon.new_from_icon_name(_ICON_FALLBACK)
             self._status_icon.set_tooltip_text("Orbit — Battery Manager")
@@ -356,106 +443,137 @@ class OrbitTrayApp:
     # ── Menu Handlers ─────────────────────────────────────────────────────────
 
     def _on_open_status(self, _item: Gtk.MenuItem) -> None:
-        py  = sys.executable
-        cli = str(_PROJECT_ROOT / "cli" / "__init__.py")
-        _launch_terminal(f"{py} {cli} --db {self._db_path} status")
+        logger.info(">>> Menu clicked: Open Status Dashboard")
+        try:
+            py  = sys.executable
+            cli = str(_PROJECT_ROOT / "cli" / "__init__.py")
+            cmd = f"{py} {cli} --db {self._db_path} status"
+            _launch_terminal(cmd)
+        except Exception as exc:
+            logger.exception("Error in _on_open_status handler: %s", exc)
 
     def _on_open_report(self, _item: Gtk.MenuItem) -> None:
-        py  = sys.executable
-        cli = str(_PROJECT_ROOT / "cli" / "__init__.py")
-        _launch_terminal(f"{py} {cli} --db {self._db_path} report")
+        logger.info(">>> Menu clicked: View Battery Report")
+        try:
+            py  = sys.executable
+            cli = str(_PROJECT_ROOT / "cli" / "__init__.py")
+            cmd = f"{py} {cli} --db {self._db_path} report"
+            _launch_terminal(cmd)
+        except Exception as exc:
+            logger.exception("Error in _on_open_report handler: %s", exc)
 
     def _on_shadow_toggle(self, item: Gtk.CheckMenuItem) -> None:
-        self._shadow_mode = item.get_active()
-        state = "enabled" if self._shadow_mode else "disabled"
-        _send_desktop_notify("Orbit", f"Shadow mode {state}.")
-        config_path = _PROJECT_ROOT / "config.yaml"
-        if config_path.exists():
-            try:
+        logger.info(">>> Menu clicked: Shadow Mode Toggle")
+        try:
+            self._shadow_mode = item.get_active()
+            state = "enabled" if self._shadow_mode else "disabled"
+            logger.info("Shadow mode toggled to: %s", state)
+            _send_desktop_notify("Orbit", f"Shadow mode {state}.")
+            config_path = _PROJECT_ROOT / "config.yaml"
+            if config_path.exists():
                 import yaml
                 with open(config_path, "r") as f:
                     cfg = yaml.safe_load(f) or {}
                 cfg["shadow_mode"] = self._shadow_mode
                 with open(config_path, "w") as f:
                     yaml.safe_dump(cfg, f, default_flow_style=False)
-            except Exception as e:
-                logger.error("Failed to save shadow_mode: %s", e)
+        except Exception as exc:
+            logger.exception("Error in _on_shadow_toggle handler: %s", exc)
 
     def _on_restart(self, _item: Gtk.MenuItem) -> None:
+        logger.info(">>> Menu clicked: Restart Daemon")
         try:
-            subprocess.run(
+            res = subprocess.run(
                 ["systemctl", "--user", "restart", "powerlayer"],
-                timeout=10, check=False,
+                capture_output=True, text=True, timeout=10
             )
+            logger.info("Systemd restart exit code: %d, output: %s", res.returncode, res.stdout + res.stderr)
             _send_desktop_notify("Orbit", "Daemon restarted.")
         except Exception as exc:
+            logger.exception("Restart failed: %s", exc)
             _send_desktop_notify("Orbit", f"Restart failed: {exc}", "critical")
 
     def _on_show_logs(self, _item: Gtk.MenuItem) -> None:
-        _launch_terminal("journalctl --user -u powerlayer -f")
+        logger.info(">>> Menu clicked: Follow Logs")
+        try:
+            _launch_terminal("journalctl --user -u powerlayer -f")
+        except Exception as exc:
+            logger.exception("Error in _on_show_logs handler: %s", exc)
 
     def _on_quit(self, _item: Gtk.MenuItem) -> None:
-        self._reader.stop()
-        Gtk.main_quit()
+        logger.info(">>> Menu clicked: Quit Tray")
+        try:
+            self._reader.stop()
+            Gtk.main_quit()
+        except Exception as exc:
+            logger.exception("Error in _on_quit handler: %s", exc)
 
     # ── Gtk.StatusIcon Popup Handlers ────────────────────────────────────────
 
     def _on_status_icon_popup(self, icon, button, activate_time):
-        self._menu.popup(
-            None, None,
-            Gtk.StatusIcon.position_menu, icon,
-            button, activate_time,
-        )
+        logger.info(">>> Gtk.StatusIcon popup-menu signal triggered (button=%s, time=%s)", button, activate_time)
+        try:
+            self._menu.popup(
+                None, None,
+                Gtk.StatusIcon.position_menu, icon,
+                button, activate_time,
+            )
+        except Exception as exc:
+            logger.exception("Error in _on_status_icon_popup: %s", exc)
 
     def _on_status_icon_activate(self, icon):
-        self._menu.popup(
-            None, None,
-            Gtk.StatusIcon.position_menu, icon,
-            0, Gtk.get_current_event_time(),
-        )
+        logger.info(">>> Gtk.StatusIcon activate signal triggered (left click)")
+        try:
+            self._menu.popup(
+                None, None,
+                Gtk.StatusIcon.position_menu, icon,
+                0, Gtk.get_current_event_time(),
+            )
+        except Exception as exc:
+            logger.exception("Error in _on_status_icon_activate: %s", exc)
 
     # ── Dynamic Updates ──────────────────────────────────────────────────────
 
     def _update_menu(self) -> bool:
-        st = self._reader.status
+        try:
+            st = self._reader.status
 
-        # Status title & icon
-        if st["running"]:
-            icon_name = _ICON_THROTTLE if st["throttled_apps"] else _ICON_ACTIVE
-            self._lbl_status.set_label("⚡ Orbit — Active")
-        else:
-            icon_name = _ICON_IDLE
-            self._lbl_status.set_label("⚡ Orbit — Idle / No DB")
-
-        png = _icon_path(icon_name)
-
-        # Battery & proc info
-        bat = st.get("battery_pct")
-        bat_str = f"{bat:.0f}%" if bat is not None else "—"
-        self._lbl_battery.set_label(f"🔋 Battery: {bat_str}  |  {st['active_procs']} apps tracked")
-
-        # Throttled apps list
-        thr = st.get("throttled_apps", [])
-        if thr:
-            self._lbl_throttled.set_label(f"🚦 Throttled: {', '.join(thr[:3])}")
-        else:
-            self._lbl_throttled.set_label("🚦 Throttled: none")
-
-        # Update tray icon
-        if not self._use_status_icon and _APPINDICATOR:
-            if png:
-                self._indicator.set_icon_full(str(png), "Orbit status icon")
+            if st["running"]:
+                icon_name = _ICON_THROTTLE if st["throttled_apps"] else _ICON_ACTIVE
+                self._lbl_status.set_label("⚡ Orbit — Active")
             else:
-                self._indicator.set_icon_full(_icon_name_or_fallback(icon_name), "Orbit status icon")
-        elif self._use_status_icon:
-            if png:
-                self._status_icon.set_from_file(str(png))
+                icon_name = _ICON_IDLE
+                self._lbl_status.set_label("⚡ Orbit — Idle / No DB")
+
+            png = _icon_path(icon_name)
+
+            bat = st.get("battery_pct")
+            bat_str = f"{bat:.0f}%" if bat is not None else "—"
+            self._lbl_battery.set_label(f"🔋 Battery: {bat_str}  |  {st['active_procs']} apps tracked")
+
+            thr = st.get("throttled_apps", [])
+            if thr:
+                self._lbl_throttled.set_label(f"🚦 Throttled: {', '.join(thr[:3])}")
             else:
-                self._status_icon.set_from_icon_name(_ICON_FALLBACK)
+                self._lbl_throttled.set_label("🚦 Throttled: none")
+
+            if not self._use_status_icon and _APPINDICATOR:
+                if png:
+                    self._indicator.set_icon_full(str(png), "Orbit status icon")
+                else:
+                    self._indicator.set_icon_full(_icon_name_or_fallback(icon_name), "Orbit status icon")
+            elif self._use_status_icon:
+                if png:
+                    self._status_icon.set_from_file(str(png))
+                else:
+                    self._status_icon.set_from_icon_name(_ICON_FALLBACK)
+        except Exception as exc:
+            logger.exception("Error during _update_menu: %s", exc)
 
         return True
 
     def run(self) -> None:
+        logger.info("Starting OrbitTrayApp main loop...")
         self._reader.start()
         _send_desktop_notify("Orbit", "Tray indicator active. ⚡")
         GLib.timeout_add(500, self._update_menu)
@@ -464,22 +582,21 @@ class OrbitTrayApp:
 
 
 def main() -> None:
-    logging.basicConfig(
-        level=logging.WARNING,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
-
     ap = argparse.ArgumentParser(description="Orbit tray indicator")
     ap.add_argument("--db", type=Path,
                     default=_PROJECT_ROOT / "data" / "runtime" / "sandbox.db",
                     help="Path to the Orbit SQLite database")
     args = ap.parse_args()
 
+    _log_system_diagnostics()
+
     app = OrbitTrayApp(args.db)
     try:
         app.run()
     except KeyboardInterrupt:
-        pass
+        logger.info("Tray app interrupted by KeyboardInterrupt. Exiting.")
+    except Exception as exc:
+        logger.exception("Unhandled exception in main tray app: %s", exc)
 
 
 if __name__ == "__main__":
