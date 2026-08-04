@@ -198,3 +198,6 @@ class PowerLayerModel:
             zip(names, importances),
             key=lambda x: x[1], reverse=True
         ))
+
+
+OrbitModel = PowerLayerModel  # Alias for rebranded project

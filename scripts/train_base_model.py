@@ -1,20 +1,11 @@
 """
 scripts/train_base_model.py
 ───────────────────────────
-Train the PowerLayer base Random Forest classifier on persona datasets.
+Train the Orbit base Random Forest classifier on persona datasets.
 
 Usage:
     python scripts/train_base_model.py
     python scripts/train_base_model.py --data-dir data/personas --out model/artifacts/base_model.joblib
-
-What it does:
-  1. Loads all persona CSVs from data/personas/
-  2. Shuffles + stratified 80/20 train-test split
-  3. Adds cpu_trend_last_3_cycles synthetic trend values for training rows
-     (simulated since CSVs are static snapshots)
-  4. Trains RandomForest with class_weight='balanced'
-  5. Prints a full classification report + feature importances
-  6. Saves the trained model to model/artifacts/base_model.joblib
 """
 
 from __future__ import annotations
@@ -99,7 +90,7 @@ def add_synthetic_trend(df: pd.DataFrame, seed: int = 42) -> pd.DataFrame:
 def train(data_dir: Path, out_path: Path) -> None:
     print()
     print("═" * 60)
-    print("  PowerLayer — Base Model Training")
+    print("  Orbit — Base Model Training")
     print("═" * 60)
 
     # 1. Load data

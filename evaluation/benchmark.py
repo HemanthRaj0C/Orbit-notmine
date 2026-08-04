@@ -1,9 +1,9 @@
 """
 evaluation/benchmark.py
 ─────────────────────────────────────────────────────────────────────────────
-PowerLayer A/B Battery Drain Benchmark
+Orbit A/B Battery Drain Benchmark
 
-Measures the actual battery drain rate with and without PowerLayer active,
+Measures the actual battery drain rate with and without Orbit active,
 then produces a Markdown report with:
   • Drain rate (% per hour) in each phase
   • Estimated extra runtime gained per full charge
@@ -12,9 +12,9 @@ then produces a Markdown report with:
 
 How it works
 ────────────
-Phase A (baseline)  — run for --duration-minutes with PowerLayer STOPPED
+Phase A (baseline)  — run for --duration-minutes with Orbit STOPPED
                        and collect raw battery readings from sysfs.
-Phase B (active)    — restart PowerLayer, run for same duration, collect.
+Phase B (active)    — restart Orbit, run for same duration, collect.
 
 Both phases sample /sys/class/power_supply/BAT*/capacity every
 --sample-interval seconds, then compute a linear regression slope
@@ -221,7 +221,7 @@ def generate_report(
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     lines = [
-        "# ⚡ PowerLayer — Evaluation Report",
+        "# ⚡ Orbit — Evaluation Report",
         "",
         f"Generated: {now_str}",
         "",
@@ -244,8 +244,8 @@ def generate_report(
             lines += [
                 "## 🏆 Summary",
                 "",
-                f"| Metric | Baseline (no PowerLayer) | Active (PowerLayer ON) | Improvement |",
-                f"|--------|--------------------------|------------------------|-------------|",
+                f"| Metric | Baseline (no Orbit) | Active (Orbit ON) | Improvement |",
+                f"|--------|---------------------|-------------------|-------------|",
                 f"| Drain rate | **{b:.2f}% / hr** | **{a:.2f}% / hr** | **{improvement_pct:+.1f}%** |",
                 f"| Est. runtime (full charge) | {100/b:.1f}h | {100/a:.1f}h | **+{extra_min:.0f} min** |",
             ]
@@ -328,7 +328,7 @@ def generate_report(
 def _daemon_running() -> bool:
     try:
         result = subprocess.run(
-            ["systemctl", "--user", "is-active", "powerlayer"],
+            ["systemctl", "--user", "is-active", "orbit"],
             capture_output=True, text=True, timeout=5
         )
         if result.stdout.strip() == "active":
@@ -349,11 +349,11 @@ def _daemon_running() -> bool:
 
 
 def _daemon_stop() -> None:
-    logger.info("Stopping PowerLayer daemon...")
+    logger.info("Stopping Orbit daemon...")
     # 1. Try systemd
     try:
         subprocess.run(
-            ["systemctl", "--user", "stop", "powerlayer"],
+            ["systemctl", "--user", "stop", "orbit"],
             capture_output=True, timeout=10
         )
     except Exception:
@@ -376,22 +376,22 @@ def _daemon_stop() -> None:
 
 
 def _daemon_start() -> None:
-    logger.info("Starting PowerLayer daemon...")
+    logger.info("Starting Orbit daemon...")
     # 1. Try systemd if service loaded
     has_systemd = False
     try:
         res = subprocess.run(
-            ["systemctl", "--user", "list-unit-files", "powerlayer.service"],
+            ["systemctl", "--user", "list-unit-files", "orbit.service"],
             capture_output=True, text=True, timeout=5
         )
-        if "powerlayer.service" in res.stdout:
+        if "orbit.service" in res.stdout:
             has_systemd = True
     except Exception:
         pass
 
     if has_systemd:
         try:
-            subprocess.run(["systemctl", "--user", "start", "powerlayer"], timeout=10)
+            subprocess.run(["systemctl", "--user", "start", "orbit"], timeout=10)
             time.sleep(3)
             return
         except Exception:
@@ -413,7 +413,7 @@ def _daemon_start() -> None:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
-        description="PowerLayer battery drain benchmark (A/B test)"
+        description="Orbit battery drain benchmark (A/B test)"
     )
     parser.add_argument(
         "--duration", type=int, default=10,
@@ -425,11 +425,11 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--db", default=str(_PROJECT_ROOT / "data" / "runtime" / "sandbox.db"),
-        help="Path to PowerLayer runtime DB for throttle stats"
+        help="Path to Orbit runtime DB for throttle stats"
     )
     parser.add_argument(
         "--skip-baseline", action="store_true",
-        help="Skip baseline phase (only measure PowerLayer active phase)"
+        help="Skip baseline phase (only measure Orbit active phase)"
     )
     parser.add_argument(
         "--report-only", action="store_true",
@@ -481,10 +481,10 @@ def main(argv: list[str] | None = None) -> None:
         has_systemd = False
         try:
             res = subprocess.run(
-                ["systemctl", "--user", "list-unit-files", "powerlayer.service"],
+                ["systemctl", "--user", "list-unit-files", "orbit.service"],
                 capture_output=True, text=True, timeout=5
             )
-            if "powerlayer.service" in res.stdout:
+            if "orbit.service" in res.stdout:
                 has_systemd = True
         except Exception:
             pass
@@ -499,19 +499,19 @@ def main(argv: list[str] | None = None) -> None:
     baseline_result = None
     if not args.skip_baseline:
         logger.info("=" * 60)
-        logger.info("PHASE A — Baseline (PowerLayer OFF)")
-        logger.info("Stopping PowerLayer daemon…")
+        logger.info("PHASE A — Baseline (Orbit OFF)")
+        logger.info("Stopping Orbit daemon…")
         _daemon_stop()
 
         print(f"\n{'='*60}")
-        print(f"  PHASE A — Baseline  ({args.duration} min, PowerLayer OFF)")
+        print(f"  PHASE A — Baseline  ({args.duration} min, Orbit OFF)")
         print(f"  Unplug charger now if plugged in.")
         print(f"  Starting in 10 seconds…")
         print(f"{'='*60}\n")
         time.sleep(10)
 
         baseline_result = measure_phase(
-            "Phase A — Baseline (PowerLayer OFF)",
+            "Phase A — Baseline (Orbit OFF)",
             duration_s,
             args.sample_interval,
             bat,
@@ -520,20 +520,20 @@ def main(argv: list[str] | None = None) -> None:
 
     # ── Phase B: Active ────────────────────────────────────────────────────────
     logger.info("=" * 60)
-    logger.info("PHASE B — Active (PowerLayer ON)")
-    logger.info("Starting PowerLayer daemon…")
+    logger.info("PHASE B — Active (Orbit ON)")
+    logger.info("Starting Orbit daemon…")
     _daemon_start()
 
     since_ts = int(time.time())
 
     print(f"\n{'='*60}")
-    print(f"  PHASE B — PowerLayer Active  ({args.duration} min)")
+    print(f"  PHASE B — Orbit Active  ({args.duration} min)")
     print(f"  Starting in 5 seconds…")
     print(f"{'='*60}\n")
     time.sleep(5)
 
     active_result = measure_phase(
-        "Phase B — PowerLayer Active",
+        "Phase B — Orbit Active",
         duration_s,
         args.sample_interval,
         bat,

@@ -69,7 +69,7 @@ start_local() {
     if [[ -f "$DAEMON_PID" ]]; then
         PID=$(cat "$DAEMON_PID")
         if kill -0 "$PID" 2>/dev/null; then
-            warn "PowerLayer Daemon is already running (PID: $PID)."
+            warn "Orbit Daemon is already running (PID: $PID)."
         else
             rm -f "$DAEMON_PID"
         fi
@@ -79,7 +79,7 @@ start_local() {
     if [[ -f "$TRAY_PID" ]]; then
         PID=$(cat "$TRAY_PID")
         if kill -0 "$PID" 2>/dev/null; then
-            warn "PowerLayer Tray is already running (PID: $PID)."
+            warn "Orbit Tray is already running (PID: $PID)."
         else
             rm -f "$TRAY_PID"
         fi
@@ -87,7 +87,7 @@ start_local() {
 
     # Start Daemon (starts in background, writes logs to data/runtime/sandbox.log)
     if [[ ! -f "$DAEMON_PID" ]]; then
-        info "Starting PowerLayer Daemon in background (real data → sandbox.db)..."
+        info "Starting Orbit Daemon in background (real data → sandbox.db)..."
         "$PYTHON" "$PROJECT_ROOT/tools/powerlayer_daemon.py" --live --interval 7 --db "$PROJECT_ROOT/data/runtime/sandbox.db" > /dev/null 2>&1 &
         echo $! > "$DAEMON_PID"
         ok "Daemon started (PID: $(cat "$DAEMON_PID")). Logs: data/runtime/sandbox.log"
@@ -96,7 +96,7 @@ start_local() {
     # Start Tray (if X/Wayland display available)
     if [[ ! -f "$TRAY_PID" ]]; then
         if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]; then
-            info "Starting PowerLayer Tray in background (reads sandbox.db)..."
+            info "Starting Orbit Tray in background (reads sandbox.db)..."
             export POWERLAYER_ROOT="$PROJECT_ROOT"
             TRAY_LOG="$PROJECT_ROOT/data/runtime/tray.log"
             "$PYTHON" "$PROJECT_ROOT/cli/tray.py" --db "$PROJECT_ROOT/data/runtime/sandbox.db" >> "$TRAY_LOG" 2>&1 &
@@ -114,7 +114,7 @@ stop_local() {
     if [[ -f "$TRAY_PID" ]]; then
         PID=$(cat "$TRAY_PID")
         if kill -0 "$PID" 2>/dev/null; then
-            info "Stopping PowerLayer Tray (PID: $PID)..."
+            info "Stopping Orbit Tray (PID: $PID)..."
             kill "$PID" || kill -9 "$PID"
             ok "Tray stopped."
         fi
@@ -127,7 +127,7 @@ stop_local() {
     if [[ -f "$DAEMON_PID" ]]; then
         PID=$(cat "$DAEMON_PID")
         if kill -0 "$PID" 2>/dev/null; then
-            info "Stopping PowerLayer Daemon (PID: $PID)..."
+            info "Stopping Orbit Daemon (PID: $PID)..."
             kill "$PID" || kill -9 "$PID"
             ok "Daemon stopped."
         fi

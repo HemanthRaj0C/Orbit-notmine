@@ -97,9 +97,9 @@ def _notify(title: str, body: str, urgency: str = "normal") -> None:
         return
     try:
         subprocess.run(
-            ["notify-send", "--urgency", urgency, "--icon", "battery-caution",
-             "--app-name", "PowerLayer", title, body],
-            timeout=3, check=False,
+            ["notify-send", "--urgency", urgency,
+             "--app-name", "Orbit", title, body],
+            timeout=3, check=False
         )
     except Exception:
         pass
@@ -131,8 +131,9 @@ def main() -> None:
     db_path = Path(db_path_str) if Path(db_path_str).is_absolute() else _ROOT / db_path_str
     shadow_mode = not args.live
 
-    print("\n" + "="*70)
-    print("⚡ POWERLAYER — Real-time Live Prediction Daemon")
+    print("═" * 60)
+    print("⚡ ORBIT — Real-time Live Prediction Daemon")
+    print("═" * 60)
     print(f"   DB Path     : {db_path}")
     print(f"   Log Path    : {LOG_PATH}")
     print(f"   Shadow Mode : {shadow_mode} (use --live to enforce)")
@@ -329,19 +330,18 @@ def main() -> None:
                     enforcer.enforce(decision)
                     if prev != "throttle":
                         _notify(
-                            f"PowerLayer: Throttling {app_name}",
-                            f"Detected as background/unused ({decision.confidence:.0%} conf). "
-                            "CPU & network rate-limited.",
-                            urgency="normal",
+                            f"Orbit: Throttled {app_name}",
+                            f"Restricted CPU/network for {app_name} to save battery.",
+                            "low"
                         )
                     _throttle_state[app_name] = "throttle"
                 else:
                     enforcer.release(pid, app_name)
                     if prev == "throttle":
                         _notify(
-                            f"PowerLayer: Released {app_name}",
-                            "App is now active — throttling removed.",
-                            urgency="low",
+                            f"Orbit: Released {app_name}",
+                            f"Restored normal resource limits for {app_name}.",
+                            "low"
                         )
                     _throttle_state[app_name] = decision.action
 

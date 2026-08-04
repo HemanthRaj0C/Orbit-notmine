@@ -130,7 +130,7 @@ SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
 mkdir -p "$SYSTEMD_USER_DIR"
 
 # Substitute actual paths into the service files
-for svc_template in powerlayer.service powerlayer-tray.service; do
+for svc_template in orbit.service orbit-tray.service powerlayer.service powerlayer-tray.service; do
     src="$PROJECT_ROOT/scripts/$svc_template"
     dst="$SYSTEMD_USER_DIR/$svc_template"
 

@@ -1,7 +1,7 @@
 """
 cli/commands.py
 ───────────────
-Implementations for all four PowerLayer CLI commands.
+Implementations for all four Orbit CLI commands.
 
 Commands:
   status   — live dashboard: running processes, throttle state, model confidence
@@ -51,7 +51,7 @@ def cmd_status(db_path: Path, limit: int = 20) -> None:
     Show a live snapshot of recent process events, model decisions, and
     system health.
 
-    powerlayer status [--limit N]
+    orbit status [--limit N]
     """
     conn = _open_db(db_path)
     now  = int(time.time())
@@ -200,7 +200,7 @@ def cmd_explain(db_path: Path, app_name: str, limit: int = 10) -> None:
     """
     Show the reasoning behind every decision made for a specific app.
 
-    powerlayer explain <app_name> [--limit N]
+    orbit explain <app_name> [--limit N]
     """
     conn = _open_db(db_path)
 
@@ -304,9 +304,9 @@ def cmd_explain(db_path: Path, app_name: str, limit: int = 10) -> None:
         kv("last_updated",      fmt_datetime(ts) if ts else "—")
     else:
         print(dim("  No corrections set. Use:"))
-        print(dim(f"    powerlayer override {app_name} --always-allow"))
-        print(dim(f"    powerlayer override {app_name} --always-throttle"))
-        print(dim(f"    powerlayer override {app_name} --reset"))
+        print(dim(f"    orbit override {app_name} --always-allow"))
+        print(dim(f"    orbit override {app_name} --always-throttle"))
+        print(dim(f"    orbit override {app_name} --reset"))
 
     print()
     conn.close()
@@ -329,9 +329,9 @@ def cmd_override(
     """
     Set a per-app user correction.
 
-    powerlayer override <app>  --always-allow      # protect from throttling
-    powerlayer override <app>  --always-throttle   # be aggressive
-    powerlayer override <app>  --reset             # back to model default
+    orbit override <app>  --always-allow      # protect from throttling
+    orbit override <app>  --always-throttle   # be aggressive
+    orbit override <app>  --reset             # back to model default
     """
     conn = _open_db(db_path)
 
@@ -368,7 +368,7 @@ def cmd_override(
         kv("Factor", f"{factor}")
         print()
         print(dim("  Takes effect on next collector cycle (no restart needed)."))
-        print(dim(f"  To view: powerlayer explain {app_name}"))
+        print(dim(f"  To view: orbit explain {app_name}"))
 
     except Exception as exc:
         print(red(f"  ✗ Failed to save override: {exc}"))
@@ -384,7 +384,7 @@ def cmd_report(db_path: Path, hours: int = 24) -> None:
     """
     Battery savings and throttle activity report.
 
-    powerlayer report [--hours N]
+    orbit report [--hours N]
     """
     conn = _open_db(db_path)
     now  = int(time.time())

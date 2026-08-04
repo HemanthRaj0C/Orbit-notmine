@@ -1,0 +1,35 @@
+# orbit.service
+# ─────────────────────────────────────────────────────────────────────────────
+# Orbit — Adaptive Battery Manager — Background Collector Daemon
+#
+# This is a USER-LEVEL systemd unit.
+# Install with:
+#   cp scripts/orbit.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now orbit
+#
+# Or use the provided installer:  sudo ./install.sh
+# ─────────────────────────────────────────────────────────────────────────────
+
+[Unit]
+Description=Orbit Adaptive Battery Manager
+Documentation=file:///HOWTO_RUN.md
+After=graphical-session.target network-online.target
+
+[Service]
+Type=simple
+ExecStart=@@PYTHON@@ @@PROJECT_ROOT@@/tools/powerlayer_daemon.py --live --interval 7 --db @@PROJECT_ROOT@@/data/runtime/powerlayer.db
+
+Restart=on-failure
+RestartSec=10
+StartLimitBurst=5
+StartLimitIntervalSec=60
+TimeoutStopSec=30
+
+Delegate=yes
+
+Environment="PYTHONUNBUFFERED=1"
+Environment="POWERLAYER_ROOT=@@PROJECT_ROOT@@"
+
+[Install]
+WantedBy=default.target

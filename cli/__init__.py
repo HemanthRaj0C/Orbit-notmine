@@ -1,16 +1,16 @@
 """
 cli/__init__.py
 ───────────────
-PowerLayer command-line interface.
+Orbit command-line interface.
 
 Usage:
-  python -m powerlayer status                       # live dashboard
-  python -m powerlayer explain dropbox              # why was dropbox throttled?
-  python -m powerlayer override spotify --always-allow
-  python -m powerlayer override updater --always-throttle
-  python -m powerlayer override dropbox --reset
-  python -m powerlayer report                       # last 24h summary
-  python -m powerlayer report --hours 48
+  python -m orbit status                       # live dashboard
+  python -m orbit explain dropbox              # why was dropbox throttled?
+  python -m orbit override spotify --always-allow
+  python -m orbit override updater --always-throttle
+  python -m orbit override dropbox --reset
+  python -m orbit report                       # last 24h summary
+  python -m orbit report --hours 48
 
 Can also be called directly:
   python cli/__init__.py status
@@ -38,13 +38,13 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  powerlayer status
-  powerlayer explain dropbox
-  powerlayer override spotify --always-allow
-  powerlayer override updater --always-throttle
-  powerlayer override dropbox --reset
-  powerlayer report
-  powerlayer report --hours 48
+  orbit status
+  orbit explain dropbox
+  orbit override spotify --always-allow
+  orbit override updater --always-throttle
+  orbit override dropbox --reset
+  orbit report
+  orbit report --hours 48
         """,
     )
 
@@ -117,7 +117,7 @@ Examples:
     # ── benchmark ─────────────────────────────────────────────────────────────
     p_bench = sub.add_parser(
         "benchmark",
-        help="Run A/B battery benchmark test comparing baseline and PowerLayer active states",
+        help="Run A/B battery benchmark test comparing baseline and Orbit active states",
     )
     p_bench.add_argument(
         "--duration", type=int, default=10,
@@ -129,7 +129,7 @@ Examples:
     )
     p_bench.add_argument(
         "--skip-baseline", action="store_true",
-        help="Skip baseline phase (only measure PowerLayer active phase)",
+        help="Skip baseline phase (only measure Orbit active phase)",
     )
     p_bench.add_argument(
         "--report-only", action="store_true",

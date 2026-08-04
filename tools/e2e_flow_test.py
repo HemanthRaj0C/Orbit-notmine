@@ -738,7 +738,7 @@ def main() -> None:
     db_path = Path(args.db)
 
     print(f"\n{B}{C}{'═'*66}{RST}")
-    print(f"{B}{C}  ⚡  PowerLayer — End-to-End Flow Test{RST}")
+    print(f"{B}{C}  ⚡  Orbit — End-to-End Flow Test{RST}")
     print(f"{B}{C}  DB: {db_path}{RST}")
     print(f"{B}{C}{'═'*66}{RST}")
 

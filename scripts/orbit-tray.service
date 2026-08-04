@@ -1,0 +1,29 @@
+# orbit-tray.service
+# ─────────────────────────────────────────────────────────────────────────────
+# Orbit — Desktop Tray Indicator
+#
+# This is a USER-LEVEL systemd unit.
+# Starts the system tray icon automatically when the desktop session is ready.
+#
+# Install via:  sudo ./install.sh
+# ─────────────────────────────────────────────────────────────────────────────
+
+[Unit]
+Description=Orbit Desktop Tray Indicator
+Documentation=file:///HOWTO_RUN.md
+After=graphical-session.target orbit.service
+Requires=orbit.service
+
+[Service]
+Type=simple
+ExecStart=@@PYTHON@@ @@PROJECT_ROOT@@/cli/tray.py --db @@PROJECT_ROOT@@/data/runtime/powerlayer.db
+
+Restart=on-failure
+RestartSec=5
+
+Environment="DISPLAY=:0"
+Environment="PYTHONUNBUFFERED=1"
+Environment="POWERLAYER_ROOT=@@PROJECT_ROOT@@"
+
+[Install]
+WantedBy=graphical-session.target
