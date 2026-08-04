@@ -1,23 +1,21 @@
 """
 cli/tray.py
 ─────────────────────────────────────────────────────────────────────────────
-PowerLayer Desktop Tray Indicator
+Orbit Desktop Tray Indicator
 
-Shows a system-tray icon that lets the user see PowerLayer's status at a
-glance and access quick actions — just like Windows Security or Dropbox.
+Shows a system-tray icon that lets the user see Orbit's battery status at a
+glance and access quick actions from a dropdown menu — status dashboard,
+battery report, shadow mode toggle, daemon restart, logs, and quit.
 
 Compatibility:
-  • GNOME  — requires the AppIndicator extension
-             https://extensions.gnome.org/extension/615/appindicator-support/
-  • KDE Plasma 5/6  — AppIndicator / StatusNotifierItem supported natively
-  • XFCE, MATE, Cinnamon — native appindicator support
-  • Sway / Waybar — via the waybar/tray module (SNI)
+  • GNOME            — requires appindicatorsupport extension
+  • KDE Plasma 5/6   — AppIndicator / StatusNotifierItem supported natively
+  • XFCE / MATE      — AppIndicator / StatusNotifierItem supported natively
+  • Hyprland / Sway  — via waybar/tray or swaybar tray module
+  • Kali Linux       — AppIndicator3 / Gtk.StatusIcon fallback
 
 Run directly (for testing):
-    python cli/tray.py --db data/runtime/powerlayer.db
-
-Or let the service manage it:
-    systemctl --user start powerlayer-tray
+    python cli/tray.py --db data/runtime/sandbox.db
 """
 
 from __future__ import annotations
@@ -25,66 +23,72 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
-# ── Graceful import of GTK / AppIndicator ─────────────────────────────────────
+logger = logging.getLogger(__name__)
+
+# ── Project root ───────────────────────────────────────────────────────────────
+_HERE         = Path(__file__).resolve().parent
+_PROJECT_ROOT = _HERE.parent
+
+# ── Icon configuration ─────────────────────────────────────────────────────────
+_ICON_DIR      = _PROJECT_ROOT / "assets" / "icons"
+_ICON_DIR_STR  = str(_ICON_DIR)
+_ICON_ACTIVE   = "powerlayer-active"
+_ICON_IDLE     = "powerlayer-idle"
+_ICON_THROTTLE = "powerlayer-throttle"
+_ICON_FALLBACK = "battery-good-symbolic"
+
+
+def _icon(name: str) -> str:
+    """Return icon name if its PNG exists in _ICON_DIR, else system fallback."""
+    if (_ICON_DIR / f"{name}.png").exists():
+        return name
+    return _ICON_FALLBACK
+
+
+# ── Imports for GTK, AppIndicator3, and Desktop Notifications ──────────────────
 try:
     import gi
     gi.require_version("Gtk", "3.0")
     from gi.repository import Gtk, GLib
     _GTK = True
-except ImportError:
+except Exception:
     _GTK = False
 
 try:
-    gi.require_version("AppIndicator3", "0.1")
-    from gi.repository import AppIndicator3
-    _APPINDICATOR = True
+    # Try standard AppIndicator3 first, then AyatanaAppIndicator3
+    try:
+        gi.require_version("AppIndicator3", "0.1")
+        from gi.repository import AppIndicator3
+        _APPINDICATOR = True
+    except Exception:
+        gi.require_version("AyatanaAppIndicator3", "0.1")
+        from gi.repository import AyatanaAppIndicator3 as AppIndicator3
+        _APPINDICATOR = True
 except Exception:
     _APPINDICATOR = False
 
 try:
     gi.require_version("Notify", "0.7")
     from gi.repository import Notify
-    Notify.init("PowerLayer")
+    Notify.init("Orbit")
     _NOTIFY = True
 except Exception:
     _NOTIFY = False
-
-logger = logging.getLogger(__name__)
-
-# ── Project root ───────────────────────────────────────────────────────────────
-_HERE = Path(__file__).resolve().parent
-_PROJECT_ROOT = _HERE.parent
-
-# ── Icon paths ─────────────────────────────────────────────────────────────────
-_ICON_DIR = _PROJECT_ROOT / "assets" / "icons"
-_ICON_ACTIVE   = str(_ICON_DIR / "powerlayer-active.png")
-_ICON_IDLE     = str(_ICON_DIR / "powerlayer-idle.png")
-_ICON_THROTTLE = str(_ICON_DIR / "powerlayer-throttle.png")
-_ICON_FALLBACK = "battery-good-symbolic"           # system theme fallback
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _icon(name: str) -> str:
-    """Return path if file exists, else fall back to a system theme icon."""
-    if os.path.isfile(name):
-        return name
-    return _ICON_FALLBACK
-
-
 def _send_desktop_notify(title: str, body: str, urgency: str = "normal") -> None:
-    """
-    Send a desktop notification via libnotify (gi) if available,
-    falling back to notify-send shell command.
-    """
+    """Send a desktop notification via Notify or notify-send."""
     if _NOTIFY:
         try:
             n = Notify.Notification.new(title, body, "dialog-information")
@@ -98,55 +102,50 @@ def _send_desktop_notify(title: str, body: str, urgency: str = "normal") -> None
             return
         except Exception:
             pass
-
-    # Fallback: notify-send
     try:
-        urgency_flag = ["--urgency", urgency]
         subprocess.run(
-            ["notify-send", *urgency_flag, title, body],
+            ["notify-send", "--urgency", urgency, title, body],
             timeout=3, check=False,
         )
     except FileNotFoundError:
-        logger.debug("notify-send not found — desktop notification skipped.")
+        pass
 
 
-def _run_cli(*args: str) -> str:
-    """Run a powerlayer CLI sub-command and return its output."""
-    py = sys.executable
-    cli = str(_PROJECT_ROOT / "cli" / "__init__.py")
-    try:
-        result = subprocess.run(
-            [py, cli, *args],
-            capture_output=True, text=True, timeout=10
-        )
-        return (result.stdout + result.stderr).strip()
-    except Exception as exc:
-        return f"Error: {exc}"
+def _launch_terminal(cmd: str) -> None:
+    """Launch a terminal emulator running cmd in bash."""
+    bash_cmd = f"{cmd}; echo; read -p 'Press Enter to exit...' dummy"
+    for term in ["kitty", "alacritty", "foot", "gnome-terminal", "konsole", "xterm"]:
+        if not shutil.which(term):
+            continue
+        try:
+            if term in ("gnome-terminal", "konsole"):
+                subprocess.Popen([term, "--", "bash", "-c", bash_cmd])
+            else:
+                subprocess.Popen([term, "-e", "bash", "-c", bash_cmd])
+            return
+        except Exception as exc:
+            logger.warning("Failed to launch terminal %s: %s", term, exc)
+    logger.warning("No working terminal found to run: %s", cmd)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# DB reader (runs in background thread, no GTK lock needed)
+# DB Status Reader (background thread)
 # ─────────────────────────────────────────────────────────────────────────────
 
 class StatusReader(threading.Thread):
-    """
-    Polls the PowerLayer DB every 15 seconds and exposes the latest status
-    as a plain dict that the tray can read safely.
-    """
-
-    POLL_INTERVAL = 15          # seconds between DB polls
+    """Polls the Orbit SQLite database every 15s for live state."""
+    POLL_INTERVAL = 15
 
     def __init__(self, db_path: Path) -> None:
-        super().__init__(daemon=True, name="pl-status-reader")
+        super().__init__(daemon=True, name="orbit-status-reader")
         self.db_path = db_path
-        self._lock = threading.Lock()
+        self._lock   = threading.Lock()
         self._status: dict = {
             "running":        False,
             "battery_pct":    None,
             "active_procs":   0,
             "throttled_apps": [],
             "total_actions":  0,
-            "total_savings_mah": 0,
         }
         self._stop = threading.Event()
 
@@ -170,14 +169,10 @@ class StatusReader(threading.Thread):
             import sqlite3
             conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=3)
             conn.row_factory = sqlite3.Row
-
-            # Battery
             row = conn.execute(
                 "SELECT battery_pct FROM events ORDER BY timestamp DESC, id DESC LIMIT 1"
             ).fetchone()
             battery = row["battery_pct"] if row else None
-
-            # Recently throttled apps (last 5 min)
             cutoff = int(time.time()) - 300
             throttled = [
                 r["app_name"] for r in conn.execute(
@@ -187,21 +182,13 @@ class StatusReader(threading.Thread):
                     (cutoff,),
                 ).fetchall()
             ]
-
-            # Total action count
-            total = conn.execute(
-                "SELECT COUNT(*) FROM action_log"
-            ).fetchone()[0]
-
-            # Active procs from last 30s
+            total  = conn.execute("SELECT COUNT(*) FROM action_log").fetchone()[0]
             cutoff30 = int(time.time()) - 30
             active = conn.execute(
                 "SELECT COUNT(DISTINCT app_name) FROM events WHERE timestamp > ?",
                 (cutoff30,),
             ).fetchone()[0]
-
             conn.close()
-
             with self._lock:
                 self._status = {
                     "running":        True,
@@ -217,33 +204,22 @@ class StatusReader(threading.Thread):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Tray Application
+# Orbit Tray Application (GTK3 / AppIndicator3)
 # ─────────────────────────────────────────────────────────────────────────────
 
-class PowerLayerTray:
+class OrbitTrayApp:
     """
-    AppIndicator3-based system tray icon for PowerLayer.
-
-    Menu structure:
-      ⚡ PowerLayer — Active (battery icon)
-      ──────────────────────────────────
-      📊 Status Dashboard...
-      📋 View Report...
-      ──────────────────────────────────
-      ⚙  Open Config...
-      🔕 Shadow Mode (toggle)
-      ──────────────────────────────────
-      🔄 Restart Daemon
-      ❌ Quit Tray
+    GTK3 Tray Application for Orbit using AppIndicator3 or Gtk.StatusIcon.
+    Renders a drop-down menu with status, actions, shadow mode, and controls.
     """
 
-    UPDATE_INTERVAL_MS = 15_000     # update menu label every 15 s
+    UPDATE_INTERVAL_MS = 15_000
 
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
-        self._reader = StatusReader(db_path)
+        self._reader  = StatusReader(db_path)
         self._shadow_mode = True
-        
+
         config_path = _PROJECT_ROOT / "config.yaml"
         if config_path.exists():
             try:
@@ -255,35 +231,30 @@ class PowerLayerTray:
                 pass
 
         if not _GTK:
-            logger.error("PyGObject / GTK3 not available. Cannot start tray.")
+            logger.error("GTK3 is required for Orbit Tray indicator.")
             sys.exit(1)
 
-        if not _APPINDICATOR:
-            logger.warning(
-                "AppIndicator3 not available. Falling back to Gtk.StatusIcon "
-                "(less reliable, deprecated in GNOME)."
-            )
-            self._use_status_icon = True
-        else:
-            self._use_status_icon = False
+        self._use_status_icon = not _APPINDICATOR
+        if self._use_status_icon:
+            logger.warning("AppIndicator3 unavailable. Using Gtk.StatusIcon fallback.")
 
         self._build()
-
-    # ── Build UI ──────────────────────────────────────────────────────────────
 
     def _build(self) -> None:
         if not self._use_status_icon:
             self._indicator = AppIndicator3.Indicator.new(
-                "powerlayer",
+                "orbit",
                 _icon(_ICON_IDLE),
                 AppIndicator3.IndicatorCategory.APPLICATION_STATUS,
             )
+            self._indicator.set_icon_theme_path(_ICON_DIR_STR)
             self._indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
             self._indicator.set_title("Orbit")
         else:
-            self._status_icon = Gtk.StatusIcon.new_from_icon_name("battery-good-symbolic")
-            self._status_icon.set_tooltip_text("Orbit")
+            self._status_icon = Gtk.StatusIcon.new_from_icon_name(_ICON_FALLBACK)
+            self._status_icon.set_tooltip_text("Orbit — Battery Manager")
             self._status_icon.connect("popup-menu", self._on_status_icon_popup)
+            self._status_icon.connect("activate",   self._on_status_icon_activate)
 
         self._menu = self._build_menu()
 
@@ -293,7 +264,7 @@ class PowerLayerTray:
     def _build_menu(self) -> Gtk.Menu:
         menu = Gtk.Menu()
 
-        # ── Header label ──────────────────────────────────────────────────────
+        # Header status labels
         self._lbl_status = Gtk.MenuItem(label="⚡ Orbit — Starting…")
         self._lbl_status.set_sensitive(False)
         menu.append(self._lbl_status)
@@ -308,7 +279,7 @@ class PowerLayerTray:
 
         menu.append(Gtk.SeparatorMenuItem())
 
-        # ── Actions ───────────────────────────────────────────────────────────
+        # Action items
         item_status = Gtk.MenuItem(label="📊  Open Status Dashboard")
         item_status.connect("activate", self._on_open_status)
         menu.append(item_status)
@@ -319,7 +290,7 @@ class PowerLayerTray:
 
         menu.append(Gtk.SeparatorMenuItem())
 
-        # Shadow mode toggle
+        # Shadow Mode Toggle
         self._item_shadow = Gtk.CheckMenuItem(label="🔕  Shadow Mode (no enforcement)")
         self._item_shadow.set_active(self._shadow_mode)
         self._item_shadow.connect("toggled", self._on_shadow_toggle)
@@ -327,6 +298,7 @@ class PowerLayerTray:
 
         menu.append(Gtk.SeparatorMenuItem())
 
+        # Control items
         item_restart = Gtk.MenuItem(label="🔄  Restart Daemon")
         item_restart.connect("activate", self._on_restart)
         menu.append(item_restart)
@@ -344,61 +316,22 @@ class PowerLayerTray:
         menu.show_all()
         return menu
 
-    # ── Periodic update ───────────────────────────────────────────────────────
-
-    def _schedule_update(self) -> None:
-        GLib.timeout_add(self.UPDATE_INTERVAL_MS, self._update_menu)
-
-    def _update_menu(self) -> bool:
-        """Called every UPDATE_INTERVAL_MS ms on the GTK main thread."""
-        st = self._reader.status
-
-        # Status label
-        if st["running"]:
-            icon = _icon(_ICON_THROTTLE) if st["throttled_apps"] else _icon(_ICON_ACTIVE)
-            self._lbl_status.set_label("⚡ Orbit — Active")
-        else:
-            icon = _icon(_ICON_IDLE)
-            self._lbl_status.set_label("⚡ Orbit — Idle / No DB")
-
-        # Battery
-        bat = st.get("battery_pct")
-        bat_str = f"{bat:.0f}%" if bat is not None else "—"
-        self._lbl_battery.set_label(f"🔋 Battery: {bat_str}  |  {st['active_procs']} apps tracked")
-
-        # Throttled
-        thr = st.get("throttled_apps", [])
-        if thr:
-            self._lbl_throttled.set_label(f"🚦 Throttled: {', '.join(thr[:3])}")
-        else:
-            self._lbl_throttled.set_label("🚦 Throttled: none")
-
-        # Update icon
-        if not self._use_status_icon and _APPINDICATOR:
-            self._indicator.set_icon_full(icon, "PowerLayer status icon")
-
-        return True     # Keep the timeout running
-
-    # ── Menu callbacks ────────────────────────────────────────────────────────
+    # ── Menu Handlers ─────────────────────────────────────────────────────────
 
     def _on_open_status(self, _item: Gtk.MenuItem) -> None:
-        """Open a terminal running `powerlayer status`."""
-        py = sys.executable
+        py  = sys.executable
         cli = str(_PROJECT_ROOT / "cli" / "__init__.py")
         _launch_terminal(f"{py} {cli} --db {self._db_path} status")
 
     def _on_open_report(self, _item: Gtk.MenuItem) -> None:
-        py = sys.executable
+        py  = sys.executable
         cli = str(_PROJECT_ROOT / "cli" / "__init__.py")
         _launch_terminal(f"{py} {cli} --db {self._db_path} report")
 
     def _on_shadow_toggle(self, item: Gtk.CheckMenuItem) -> None:
         self._shadow_mode = item.get_active()
         state = "enabled" if self._shadow_mode else "disabled"
-        _send_desktop_notify("PowerLayer", f"Shadow mode {state}.")
-        logger.info("Shadow mode %s via tray.", state)
-        
-        # Write to config.yaml
+        _send_desktop_notify("Orbit", f"Shadow mode {state}.")
         config_path = _PROJECT_ROOT / "config.yaml"
         if config_path.exists():
             try:
@@ -409,17 +342,17 @@ class PowerLayerTray:
                 with open(config_path, "w") as f:
                     yaml.safe_dump(cfg, f, default_flow_style=False)
             except Exception as e:
-                logger.error("Failed to save shadow_mode to config.yaml: %s", e)
+                logger.error("Failed to save shadow_mode: %s", e)
 
     def _on_restart(self, _item: Gtk.MenuItem) -> None:
         try:
             subprocess.run(
                 ["systemctl", "--user", "restart", "powerlayer"],
-                timeout=10, check=False
+                timeout=10, check=False,
             )
-            _send_desktop_notify("PowerLayer", "Daemon restarted.")
+            _send_desktop_notify("Orbit", "Daemon restarted.")
         except Exception as exc:
-            _send_desktop_notify("PowerLayer", f"Restart failed: {exc}", "critical")
+            _send_desktop_notify("Orbit", f"Restart failed: {exc}", "critical")
 
     def _on_show_logs(self, _item: Gtk.MenuItem) -> None:
         _launch_terminal("journalctl --user -u powerlayer -f")
@@ -428,82 +361,80 @@ class PowerLayerTray:
         self._reader.stop()
         Gtk.main_quit()
 
-    # ── Fallback StatusIcon ───────────────────────────────────────────────────
+    # ── Gtk.StatusIcon Popup Handlers ────────────────────────────────────────
 
-    def _on_status_icon_popup(self, icon, button, time):
-        self._menu.popup(None, None, None, None, button, time)
+    def _on_status_icon_popup(self, icon, button, activate_time):
+        self._menu.popup(
+            None, None,
+            Gtk.StatusIcon.position_menu, icon,
+            button, activate_time,
+        )
 
-    # ── Run ───────────────────────────────────────────────────────────────────
+    def _on_status_icon_activate(self, icon):
+        self._menu.popup(
+            None, None,
+            Gtk.StatusIcon.position_menu, icon,
+            0, Gtk.get_current_event_time(),
+        )
+
+    # ── Dynamic Updates ──────────────────────────────────────────────────────
+
+    def _update_menu(self) -> bool:
+        st = self._reader.status
+
+        # Status title & icon
+        if st["running"]:
+            icon_name = _ICON_THROTTLE if st["throttled_apps"] else _ICON_ACTIVE
+            self._lbl_status.set_label("⚡ Orbit — Active")
+        else:
+            icon_name = _ICON_IDLE
+            self._lbl_status.set_label("⚡ Orbit — Idle / No DB")
+
+        icon = _icon(icon_name)
+
+        # Battery & proc info
+        bat = st.get("battery_pct")
+        bat_str = f"{bat:.0f}%" if bat is not None else "—"
+        self._lbl_battery.set_label(f"🔋 Battery: {bat_str}  |  {st['active_procs']} apps tracked")
+
+        # Throttled apps list
+        thr = st.get("throttled_apps", [])
+        if thr:
+            self._lbl_throttled.set_label(f"🚦 Throttled: {', '.join(thr[:3])}")
+        else:
+            self._lbl_throttled.set_label("🚦 Throttled: none")
+
+        # Update tray icon
+        if not self._use_status_icon and _APPINDICATOR:
+            self._indicator.set_icon_full(icon, "Orbit status icon")
+
+        return True
 
     def run(self) -> None:
         self._reader.start()
-        self._schedule_update()
-        GLib.timeout_add(500, self._update_menu)   # first update quickly
-        _send_desktop_notify("Orbit", "Tray indicator started. ⚡")
+        _send_desktop_notify("Orbit", "Tray indicator active. ⚡")
+        GLib.timeout_add(500, self._update_menu)
+        GLib.timeout_add(self.UPDATE_INTERVAL_MS, self._update_menu)
         Gtk.main()
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Helpers
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _launch_terminal(cmd: str) -> None:
-    """
-    Launch a command in the user's preferred terminal emulator.
-    Tries modern terminals first (kitty, alacritty, wezterm, foot),
-    then desktop defaults (gnome-terminal, konsole, xfce4-terminal, xterm).
-    """
-    terms = ["kitty", "alacritty", "wezterm", "foot", "gnome-terminal", "konsole", "xfce4-terminal", "xterm"]
-    for term in terms:
-        if not _which(term):
-            continue
-        try:
-            if term == "gnome-terminal":
-                subprocess.Popen(["gnome-terminal", "--", "bash", "-c", f"{cmd}; read -p 'Press Enter…'"])
-            elif term == "konsole":
-                subprocess.Popen(["konsole", "-e", "bash", "-c", f"{cmd}; read -p 'Press Enter…'"])
-            elif term in ["kitty", "alacritty", "wezterm", "foot"]:
-                subprocess.Popen([term, "bash", "-c", f"{cmd}; read -p 'Press Enter…'"])
-            else:
-                subprocess.Popen([term, "-e", f"bash -c '{cmd}; read -p Press Enter…'"])
-            return
-        except Exception:
-            continue
-    logger.warning("No suitable terminal emulator found.")
-
-
-def _which(cmd: str) -> bool:
-    import shutil
-    return shutil.which(cmd) is not None
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Entry point
-# ─────────────────────────────────────────────────────────────────────────────
-
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="PowerLayer desktop tray indicator"
-    )
-    parser.add_argument(
-        "--db",
-        default=str(_PROJECT_ROOT / "data" / "runtime" / "sandbox.db"),
-        help="Path to the PowerLayer runtime DB",
-    )
-    parser.add_argument("--debug", action="store_true")
-    args = parser.parse_args()
-
     logging.basicConfig(
-        level=logging.DEBUG if args.debug else logging.INFO,
+        level=logging.WARNING,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
-    db = Path(args.db)
-    if not db.parent.exists():
-        db.parent.mkdir(parents=True)
+    ap = argparse.ArgumentParser(description="Orbit tray indicator")
+    ap.add_argument("--db", type=Path,
+                    default=_PROJECT_ROOT / "data" / "runtime" / "sandbox.db",
+                    help="Path to the Orbit SQLite database")
+    args = ap.parse_args()
 
-    app = PowerLayerTray(db_path=db)
-    app.run()
+    app = OrbitTrayApp(args.db)
+    try:
+        app.run()
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":

@@ -42,7 +42,7 @@ mkdir -p "$PID_DIR"
 
 # ── Detect Python ─────────────────────────────────────────────────────────────
 PYTHON=""
-for candidate in python3.13 python3.12 python3.11 python3.10 python3.9 python3; do
+for candidate in python3 python3.14 python3.13 python3.12 python3.11 python3.10 python3.9; do
     if command -v "$candidate" &>/dev/null; then
         PYTHON="$candidate"
         break
@@ -98,7 +98,8 @@ start_local() {
         if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]; then
             info "Starting PowerLayer Tray in background (reads sandbox.db)..."
             export POWERLAYER_ROOT="$PROJECT_ROOT"
-            "$PYTHON" "$PROJECT_ROOT/cli/tray.py" --db "$PROJECT_ROOT/data/runtime/sandbox.db" > /dev/null 2>&1 &
+            TRAY_LOG="$PROJECT_ROOT/data/runtime/tray.log"
+            "$PYTHON" "$PROJECT_ROOT/cli/tray.py" --db "$PROJECT_ROOT/data/runtime/sandbox.db" >> "$TRAY_LOG" 2>&1 &
             echo $! > "$TRAY_PID"
             ok "Tray started (PID: $(cat "$TRAY_PID"))."
         else

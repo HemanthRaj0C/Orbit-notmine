@@ -61,19 +61,10 @@ _RESULTS_JSON = _PROJECT_ROOT / "data" / "runtime" / "benchmark_results.json"
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _find_battery() -> Optional[Path]:
-    """Return the sysfs path for the first battery found."""
-    base = Path("/sys/class/power_supply")
-    for p in sorted(base.iterdir()):
-        cap = p / "capacity"
-        typ = p / "type"
-        if cap.exists():
-            try:
-                t = typ.read_text().strip()
-                if t == "Battery":
-                    return p
-            except Exception:
-                if "BAT" in p.name:
-                    return p
+    """Return the sysfs path for BAT2."""
+    bat2 = Path("/sys/class/power_supply/BAT2")
+    if (bat2 / "capacity").exists():
+        return bat2
     return None
 
 

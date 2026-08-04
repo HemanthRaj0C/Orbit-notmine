@@ -99,22 +99,10 @@ _DEFAULTS = {
 # ─────────────────────────────────────────────────────────────────────────────
 
 def detect_battery_path() -> Path | None:
-    """
-    Scan /sys/class/power_supply/ and return the first BAT* directory
-    that has a readable 'capacity' file.  Handles BAT0, BAT1, BATT, etc.
-    Works on any Linux distro.
-    """
-    ps_root = Path("/sys/class/power_supply")
-    if not ps_root.exists():
-        return None
-    for entry in sorted(ps_root.iterdir()):
-        # Match BAT0, BAT1, BATT, battery, etc.
-        name = entry.name.upper()
-        if "BAT" in name or name == "BATTERY":
-            cap_file = entry / "capacity"
-            if cap_file.exists():
-                logger.info("Battery detected: %s", entry)
-                return entry
+    """Return the sysfs path for BAT2."""
+    bat2 = Path("/sys/class/power_supply/BAT2")
+    if (bat2 / "capacity").exists():
+        return bat2
     return None
 
 

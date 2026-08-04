@@ -42,17 +42,10 @@ APPS = {
 
 
 def _get_live_battery() -> float:
-    ps_root = Path("/sys/class/power_supply")
-    if ps_root.exists():
-        for entry in sorted(ps_root.iterdir()):
-            if "BAT" in entry.name.upper() or entry.name.upper() == "BATTERY":
-                cap_file = entry / "capacity"
-                if cap_file.exists():
-                    try:
-                        return float(cap_file.read_text().strip())
-                    except ValueError:
-                        pass
-    return 100.0
+    try:
+        return float(Path("/sys/class/power_supply/BAT2/capacity").read_text().strip())
+    except Exception:
+        return 100.0
 
 
 def seed(conn: sqlite3.Connection) -> None:
