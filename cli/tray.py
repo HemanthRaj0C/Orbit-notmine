@@ -27,6 +27,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
+from typing import NamedTuple
 
 # ── Project root ───────────────────────────────────────────────────────────────
 _HERE         = Path(__file__).resolve().parent
@@ -182,6 +183,56 @@ def _choose_backend() -> str:
     if not wayland:
         return "statusicon"      # X11 without an SNI host → classic XEmbed tray (XFCE/LXDE/i3bar…)
     return "appindicator" if _APPINDICATOR else "none"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Pure view logic: daemon status → what the tray shows (no GTK needed)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TrayView(NamedTuple):
+    icon: str            # logical icon name (_ICON_*), before the theme fallback
+    headline: str        # first menu line, indicator title
+    battery_line: str    # second menu line
+    apps_line: str       # third menu line (slowed apps / monitoring count)
+
+    @property
+    def tooltip(self) -> str:
+        return f"{self.headline}\n{self.battery_line}"
+
+
+def tray_view(status: dict, mode: str) -> TrayView:
+    """Icon + menu text for a StatusReader status dict and the current mode.
+
+    Raises KeyError if `status` lacks 'running' (or 'active_procs' when no app
+    is slowed), exactly like the inline code it was extracted from.
+    """
+    st = status
+    thr = st.get("throttled_apps", []) if st["running"] else []
+
+    if not st["running"]:
+        icon, headline = _ICON_IDLE, "Orbit · Not running"
+    elif mode == "paused":
+        icon, headline = _ICON_IDLE, "Orbit · Paused"
+    elif mode == "shadow":
+        icon, headline = _ICON_SHADOW, "Orbit · Observing (shadow mode)"
+    elif thr:
+        icon, headline = _ICON_THROTTLE, "Orbit · Saving battery"
+    else:
+        icon, headline = _ICON_ACTIVE, "Orbit · Active"
+
+    bat = st.get("battery_pct")
+    if bat is None:
+        bat_str = "No battery detected"
+    else:
+        bat_str = f"Battery {bat:.0f}%  ·  " + ("plugged in" if st.get("on_ac") else "discharging")
+
+    if thr:
+        more = f" +{len(thr) - 3}" if len(thr) > 3 else ""
+        apps = f"Slowed: {', '.join(thr[:3])}{more}"
+    else:
+        n = st["active_procs"]
+        apps = f"Monitoring {n} app{'s' if n != 1 else ''}  ·  none slowed"
+    return TrayView(icon, headline, bat_str, apps)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -695,36 +746,13 @@ class OrbitTrayApp:
             st = self._reader.status
             mode = self._current_mode(st.get("shadow"))
             self._set_mode_radio(mode)
-            thr = st.get("throttled_apps", []) if st["running"] else []
+            view = tray_view(st, mode)
+            headline, tooltip = view.headline, view.tooltip
+            self._lbl_status.set_label(view.headline)
+            self._lbl_battery.set_label(view.battery_line)
+            self._lbl_throttled.set_label(view.apps_line)
 
-            if not st["running"]:
-                icon, headline = _ICON_IDLE, "Orbit · Not running"
-            elif mode == "paused":
-                icon, headline = _ICON_IDLE, "Orbit · Paused"
-            elif mode == "shadow":
-                icon, headline = _ICON_SHADOW, "Orbit · Observing (shadow mode)"
-            elif thr:
-                icon, headline = _ICON_THROTTLE, "Orbit · Saving battery"
-            else:
-                icon, headline = _ICON_ACTIVE, "Orbit · Active"
-            self._lbl_status.set_label(headline)
-
-            bat = st.get("battery_pct")
-            if bat is None:
-                bat_str = "No battery detected"
-            else:
-                bat_str = f"Battery {bat:.0f}%  ·  " + ("plugged in" if st.get("on_ac") else "discharging")
-            self._lbl_battery.set_label(bat_str)
-
-            if thr:
-                more = f" +{len(thr) - 3}" if len(thr) > 3 else ""
-                self._lbl_throttled.set_label(f"Slowed: {', '.join(thr[:3])}{more}")
-            else:
-                n = st["active_procs"]
-                self._lbl_throttled.set_label(f"Monitoring {n} app{'s' if n != 1 else ''}  ·  none slowed")
-
-            tooltip = f"{headline}\n{bat_str}"
-            name = _theme_icon(icon)
+            name = _theme_icon(view.icon)
             if not self._use_status_icon:
                 if name != self._last_icon:
                     self._indicator.set_icon_full(name, headline)
