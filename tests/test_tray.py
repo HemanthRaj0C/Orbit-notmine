@@ -229,8 +229,9 @@ def test_sni_host_probe_with_real_gi_never_raises():
     gi = pytest.importorskip("gi")
     try:
         gi.require_version("Gtk", "3.0")
-    except ValueError:
-        pytest.skip("GTK 3 typelib not installed")
+        from gi.repository import Gtk  # noqa: F401
+    except (ValueError, ImportError) as exc:
+        pytest.skip(f"GTK 3 typelibs not (fully) installed: {exc}")
     assert tray._GTK is True
     assert tray._sni_host_available() in (True, False, None)
 
