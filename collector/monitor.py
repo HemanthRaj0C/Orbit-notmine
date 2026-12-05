@@ -99,11 +99,9 @@ _DEFAULTS = {
 # ─────────────────────────────────────────────────────────────────────────────
 
 def detect_battery_path() -> Path | None:
-    """Return the sysfs path for BAT2."""
-    bat2 = Path("/sys/class/power_supply/BAT2")
-    if (bat2 / "capacity").exists():
-        return bat2
-    return None
+    """First system battery (BAT0/BAT1/BAT2/CMB0…), see collector/battery.py."""
+    from collector.battery import find_battery
+    return find_battery()
 
 
 def detect_network_interface() -> str | None:
@@ -139,12 +137,10 @@ def detect_network_interface() -> str | None:
     return None
 
 
-def read_battery_pct(battery_dir: Path) -> float | None:
-    """Read battery capacity (0–100) from sysfs capacity file."""
-    try:
-        return float((battery_dir / "capacity").read_text().strip())
-    except (OSError, ValueError):
-        return None
+def read_battery_pct(battery_dir: Path | None) -> float | None:
+    """Battery percentage (fractional when energy/charge counters exist)."""
+    from collector.battery import read_battery_pct as _read
+    return _read(battery_dir) if battery_dir else None
 
 
 def read_net_bytes(interface: str) -> tuple[int, int]:
@@ -260,7 +256,8 @@ class Monitor:
             logger.warning("config.yaml not found at %s — using defaults.", cfg_path)
             cfg = {}
         # Deep-merge with defaults
-        merged = {**_DEFAULTS, **cfg}
+        from core.config import deep_merge
+        merged = deep_merge(_DEFAULTS, cfg)
         return cls(merged)
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -500,7 +497,9 @@ class Monitor:
                 "pid":         proc["pid"],
                 "event_type":  proc["event_type"],
                 "cpu_pct":     proc["cpu_pct"],
-                "net_bytes":   net_delta_per_proc if proc["is_foreground"] else 0,
+                # Interface bytes are system-wide, not per app: don't attribute them.
+                "net_bytes":   None,
+                "io_bytes":    None,
                 "battery_pct": battery_pct,
             }
             self._writer.add(row)

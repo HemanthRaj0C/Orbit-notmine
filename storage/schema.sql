@@ -12,8 +12,10 @@ CREATE TABLE IF NOT EXISTS events (
     pid         INTEGER,                -- PID at time of snapshot
     event_type  TEXT    NOT NULL,       -- 'foreground' | 'sync' | 'network' | 'wake' | 'idle'
     cpu_pct     REAL    DEFAULT 0.0,    -- cpu_percent() from psutil
-    net_bytes   INTEGER DEFAULT 0,      -- total io bytes (rx+tx delta) in this interval
-    battery_pct REAL    DEFAULT NULL    -- system battery % at snapshot time (NULL on AC-only)
+    net_bytes   INTEGER DEFAULT NULL,   -- per-app network bytes this interval (NULL = not measured)
+    battery_pct REAL    DEFAULT NULL,   -- system battery % at snapshot time (NULL when no battery)
+    io_bytes    INTEGER DEFAULT NULL,   -- per-app disk read+write bytes since previous cycle
+    on_ac       INTEGER DEFAULT NULL    -- 1 on AC power, 0 on battery, NULL unknown
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_time    ON events(timestamp);
@@ -29,8 +31,9 @@ CREATE TABLE IF NOT EXISTS events_hourly (
     app_name            TEXT    NOT NULL,
     avg_cpu_pct         REAL    DEFAULT 0.0,
     total_net_bytes     INTEGER DEFAULT 0,
-    avg_battery_drain   REAL    DEFAULT NULL,
+    avg_battery_drain   REAL    DEFAULT NULL,   -- battery % lost during the bucket (first - last reading)
     event_count         INTEGER DEFAULT 0,
+    avg_battery_pct     REAL    DEFAULT NULL,   -- mean battery level during the bucket
     UNIQUE(hour_bucket, app_name)           -- prevent duplicate aggregation runs
 );
 
@@ -41,10 +44,11 @@ CREATE INDEX IF NOT EXISTS idx_hourly_time ON events_hourly(hour_bucket);
 -- Per-app user correction bias (the personalization layer — no retraining)
 -- ─────────────────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS user_corrections (
-    app_name            TEXT    PRIMARY KEY,
+    app_name            TEXT    PRIMARY KEY COLLATE NOCASE,
     correction_factor   REAL    DEFAULT 1.0,    -- multiplier applied to model proba at inference (>1=protect, <1=throttle)
     observation_count   INTEGER DEFAULT 0,      -- how many override commands have been applied
-    last_updated_ts     INTEGER                  -- Unix epoch of last update
+    last_updated_ts     INTEGER,                 -- Unix epoch of last update
+    mode                TEXT    DEFAULT NULL     -- 'always-allow' | 'always-throttle' | NULL (soft factor only)
 );
 
 -- ─────────────────────────────────────────────────────────────────────────────
@@ -68,3 +72,35 @@ CREATE TABLE IF NOT EXISTS action_log (
 
 CREATE INDEX IF NOT EXISTS idx_action_app  ON action_log(app_name);
 CREATE INDEX IF NOT EXISTS idx_action_time ON action_log(timestamp);
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- Restrictions currently applied to the system (crash-safe recovery)
+-- Every throttle writes a row BEFORE touching the system; release deletes it.
+-- On startup (and in `--cleanup`, used by systemd ExecStopPost) every row is
+-- undone, so a crash / SIGKILL can never leave an app throttled forever.
+-- ─────────────────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS active_restrictions (
+    target      TEXT    PRIMARY KEY,     -- 'unit:<name>' | 'pid:<pid>:<starttime>' | 'net:<iface>'
+    kind        TEXT    NOT NULL,        -- 'systemd' | 'cgroup' | 'net'
+    app_name    TEXT,
+    applied_ts  INTEGER NOT NULL,
+    undo        TEXT                     -- JSON describing how to restore the previous state
+);
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- Daemon heartbeat (single row). The tray / CLI read this instead of guessing.
+-- ─────────────────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS daemon_health (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    pid             INTEGER,
+    started_ts      INTEGER,
+    last_cycle_ts   INTEGER,
+    cycle           INTEGER,
+    shadow_mode     INTEGER,
+    capabilities    TEXT,                -- JSON: foreground/idle/cpu/net providers
+    throttled_apps  TEXT,                -- JSON list of app names currently throttled
+    battery_pct     REAL,
+    on_ac           INTEGER,
+    errors          INTEGER DEFAULT 0,
+    message         TEXT
+);

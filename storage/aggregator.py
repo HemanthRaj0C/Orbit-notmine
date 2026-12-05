@@ -26,6 +26,8 @@ import logging
 import sqlite3
 import time
 
+from storage.db import transaction
+
 logger = logging.getLogger(__name__)
 
 # Default raw-data retention window (hours).
@@ -63,57 +65,55 @@ def run(
         "hourly_pruned"    : number of old hourly bucket rows deleted
         "action_log_pruned": number of old action_log rows deleted
     """
-    cutoff_ts = int(time.time()) - retention_hours * 3600
+    now = int(time.time())
+    # Only aggregate whole hours: the cutoff is floored to an hour boundary so a
+    # bucket is never split between two aggregator runs.
+    cutoff_ts = ((now - retention_hours * 3600) // 3600) * 3600
+    hourly_cutoff = now - hourly_retention_days * 86400
+    action_cutoff = now - action_log_retention_days * 86400
 
     # ── Step 1: Compute per-(hour_bucket, app_name) aggregates ───────────────
-    # hour_bucket = Unix timestamp of the floor of the hour containing the event
     aggregate_sql = """
         SELECT
             (timestamp / 3600) * 3600   AS hour_bucket,
             app_name,
             AVG(cpu_pct)                AS avg_cpu_pct,
-            SUM(net_bytes)              AS total_net_bytes,
-            AVG(battery_pct)            AS avg_battery_drain,
+            SUM(COALESCE(net_bytes, 0)) AS total_net_bytes,
+            AVG(battery_pct)            AS avg_battery_pct,
             COUNT(*)                    AS event_count
         FROM  events
         WHERE timestamp < ?
         GROUP BY hour_bucket, app_name
     """
-    cursor = conn.execute(aggregate_sql, (cutoff_ts,))
-    new_buckets = cursor.fetchall()
-
-    if not new_buckets:
-        logger.debug("Aggregator: nothing to aggregate (no events older than %dh).",
-                     retention_hours)
-        # Still prune old hourly + action_log rows even if no new raw events
-        hourly_cutoff = int(time.time()) - hourly_retention_days * 86400
-        action_cutoff = int(time.time()) - action_log_retention_days * 86400
-        hourly_pruned  = conn.execute(
-            "DELETE FROM events_hourly WHERE hour_bucket < ?", (hourly_cutoff,)
-        ).rowcount
-        action_pruned  = conn.execute(
-            "DELETE FROM action_log WHERE timestamp < ?", (action_cutoff,)
-        ).rowcount
-        conn.commit()
-        return {
-            "buckets_written": 0, "rows_deleted": 0,
-            "hourly_pruned": hourly_pruned, "action_log_pruned": action_pruned,
-        }
-
-    # ── Step 2: Upsert into events_hourly ────────────────────────────────────
-    # We use INSERT OR REPLACE but we must merge with existing rows if the
-    # bucket already exists (e.g. aggregator ran twice in the same hour).
-    # Strategy: read existing row, compute weighted average, then replace.
+    # System battery drain per hour bucket = first reading − last reading
+    # (positive = discharged).  Battery level is system-wide, so every app in
+    # the bucket shares it; NULL when there was no battery or it was charging.
+    drain_sql = """
+        SELECT hour_bucket,
+               (SELECT battery_pct FROM events e2
+                 WHERE e2.timestamp / 3600 * 3600 = b.hour_bucket AND battery_pct IS NOT NULL
+                 ORDER BY timestamp ASC, id ASC LIMIT 1) -
+               (SELECT battery_pct FROM events e3
+                 WHERE e3.timestamp / 3600 * 3600 = b.hour_bucket AND battery_pct IS NOT NULL
+                 ORDER BY timestamp DESC, id DESC LIMIT 1)
+        FROM (SELECT DISTINCT (timestamp / 3600) * 3600 AS hour_bucket
+              FROM events WHERE timestamp < ?) b
+    """
 
     buckets_written = 0
-    with conn:  # single transaction for the whole aggregation run
-        for row in new_buckets:
-            hour_bucket, app_name, avg_cpu, total_net, avg_batt, event_count = row
+    rows_deleted = 0
+    # Everything below is ONE transaction: if we crash between the INSERT and
+    # the DELETE nothing is committed, so rows can never be double-counted.
+    with transaction(conn):
+        new_buckets = conn.execute(aggregate_sql, (cutoff_ts,)).fetchall()
+        drains = {hb: (d if d is not None and d >= 0 else None)
+                  for hb, d in conn.execute(drain_sql, (cutoff_ts,)).fetchall()}
 
-            # Check if this (hour_bucket, app_name) bucket already exists
+        for hour_bucket, app_name, avg_cpu, total_net, avg_batt, event_count in new_buckets:
+            drain = drains.get(hour_bucket)
             existing = conn.execute(
                 """
-                SELECT avg_cpu_pct, total_net_bytes, avg_battery_drain, event_count
+                SELECT avg_cpu_pct, total_net_bytes, avg_battery_pct, event_count, avg_battery_drain
                 FROM   events_hourly
                 WHERE  hour_bucket = ? AND app_name = ?
                 """,
@@ -121,32 +121,26 @@ def run(
             ).fetchone()
 
             if existing is not None:
-                # Merge: weighted average for cpu/battery, sum for net_bytes
-                ex_avg_cpu, ex_total_net, ex_avg_batt, ex_count = existing
+                # Merge: weighted average for cpu/battery level, sum for bytes
+                ex_cpu, ex_net, ex_batt, ex_count, ex_drain = existing
+                ex_count = ex_count or 0
                 total_events = ex_count + event_count
-                merged_cpu = (
-                    (ex_avg_cpu * ex_count + avg_cpu * event_count) / total_events
-                    if total_events > 0 else 0.0
-                )
-                merged_net = (ex_total_net or 0) + (total_net or 0)
-                merged_batt: float | None
-                if ex_avg_batt is not None and avg_batt is not None:
-                    merged_batt = (
-                        (ex_avg_batt * ex_count + avg_batt * event_count) / total_events
-                    )
+                merged_cpu = ((ex_cpu or 0) * ex_count + (avg_cpu or 0) * event_count) / total_events
+                merged_net = (ex_net or 0) + (total_net or 0)
+                if ex_batt is not None and avg_batt is not None:
+                    merged_batt = (ex_batt * ex_count + avg_batt * event_count) / total_events
                 else:
-                    merged_batt = ex_avg_batt if ex_avg_batt is not None else avg_batt
-
+                    merged_batt = ex_batt if ex_batt is not None else avg_batt
+                merged_drain = drain if ex_drain is None else (
+                    ex_drain if drain is None else ex_drain + drain)
                 conn.execute(
                     """
                     UPDATE events_hourly
-                    SET    avg_cpu_pct       = ?,
-                           total_net_bytes   = ?,
-                           avg_battery_drain = ?,
-                           event_count       = ?
+                    SET    avg_cpu_pct = ?, total_net_bytes = ?, avg_battery_pct = ?,
+                           avg_battery_drain = ?, event_count = ?
                     WHERE  hour_bucket = ? AND app_name = ?
                     """,
-                    (merged_cpu, merged_net, merged_batt, total_events,
+                    (merged_cpu, merged_net, merged_batt, merged_drain, total_events,
                      hour_bucket, app_name),
                 )
             else:
@@ -154,64 +148,37 @@ def run(
                     """
                     INSERT INTO events_hourly
                         (hour_bucket, app_name, avg_cpu_pct, total_net_bytes,
-                         avg_battery_drain, event_count)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                         avg_battery_drain, event_count, avg_battery_pct)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (hour_bucket, app_name, avg_cpu, total_net, avg_batt, event_count),
+                    (hour_bucket, app_name, avg_cpu, total_net, drain, event_count, avg_batt),
                 )
-
             buckets_written += 1
 
-        # ── Step 3: Delete the raw rows we just aggregated ───────────────────
-        result = conn.execute(
-            "DELETE FROM events WHERE timestamp < ?",
-            (cutoff_ts,),
-        )
-        rows_deleted = result.rowcount
+        # ── Step 2: Delete the raw rows we just aggregated ───────────────────
+        rows_deleted = conn.execute(
+            "DELETE FROM events WHERE timestamp < ?", (cutoff_ts,)
+        ).rowcount
 
-    logger.info(
-        "Aggregator: wrote %d hour-buckets, deleted %d raw rows (>%dh old).",
-        buckets_written, rows_deleted, retention_hours,
-    )
+        # ── Step 3: Retention for hourly buckets and the decision log ────────
+        hourly_pruned = conn.execute(
+            "DELETE FROM events_hourly WHERE hour_bucket < ?", (hourly_cutoff,)
+        ).rowcount
+        action_pruned = conn.execute(
+            "DELETE FROM action_log WHERE timestamp < ?", (action_cutoff,)
+        ).rowcount
 
-    # ── Step 5: Prune old events_hourly rows ─────────────────────────────────
-    # Keep the last N days of hourly aggregates; older ones are not needed
-    # for model training or the report CLI.
-    hourly_cutoff = int(time.time()) - hourly_retention_days * 86400
-    hourly_prune = conn.execute(
-        "DELETE FROM events_hourly WHERE hour_bucket < ?",
-        (hourly_cutoff,),
-    )
-    hourly_pruned = hourly_prune.rowcount
-    if hourly_pruned:
+    if buckets_written or hourly_pruned or action_pruned:
         logger.info(
-            "Aggregator: pruned %d hourly buckets older than %d days.",
-            hourly_pruned, hourly_retention_days,
+            "Aggregator: wrote %d hour-buckets, deleted %d raw rows (>%dh old), "
+            "pruned %d hourly / %d action_log rows.",
+            buckets_written, rows_deleted, retention_hours, hourly_pruned, action_pruned,
         )
 
-    # ── Step 6: Prune old action_log rows ────────────────────────────────────
-    # Keep 90 days of decisions — enough for the report CLI and explain command.
-    action_cutoff = int(time.time()) - action_log_retention_days * 86400
-    action_prune = conn.execute(
-        "DELETE FROM action_log WHERE timestamp < ?",
-        (action_cutoff,),
-    )
-    action_pruned = action_prune.rowcount
-    if action_pruned:
-        logger.info(
-            "Aggregator: pruned %d action_log rows older than %d days.",
-            action_pruned, action_log_retention_days,
-        )
-
-    conn.commit()
-
-    # ── Step 7: WAL checkpoint ────────────────────────────────────────────────────
-    # Without periodic checkpointing, the .db-wal file can grow very large
-    # under continuous writes.  PASSIVE mode flushes WAL pages back into the
-    # main DB file without blocking any active readers or writers.
+    # ── Step 4: WAL checkpoint ────────────────────────────────────────────────
+    # PASSIVE flushes WAL pages back into the main DB without blocking readers.
     try:
         conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
-        logger.debug("Aggregator: WAL checkpoint completed.")
     except Exception as exc:
         logger.warning("Aggregator: WAL checkpoint failed: %s", exc)
 

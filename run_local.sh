@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # run_local.sh
 # ─────────────────────────────────────────────────────────────────────────────
-# PowerLayer — Local Development & Demo Runner
+# Orbit — Local Development & Demo Runner
 #
-# Allows running the entire PowerLayer pipeline (Daemon, Tray, CLI) in local
+# Allows running the entire Orbit pipeline (Daemon, Tray, CLI) in local
 # user space without installing systemd services, modifying sudoers, or copying
 # global commands.
 #
@@ -40,19 +40,23 @@ TRAY_PID="$PID_DIR/tray.pid"
 
 mkdir -p "$PID_DIR"
 
-# ── Detect Python ─────────────────────────────────────────────────────────────
+# ── Python environment (auto-setup on first run, then instant) ────────────────
+# scripts/bootstrap.sh checks for missing distro packages (tray, notifications,
+# icons, …), asks ONCE before using sudo, creates .venv and installs the Python
+# packages. The result is remembered in data/runtime/.setup-state, so later
+# runs skip the checks unless requirements.txt or bootstrap.sh change.
+# shellcheck source=scripts/bootstrap.sh
+source "$PROJECT_ROOT/scripts/bootstrap.sh"
 PYTHON=""
-for candidate in python3 python3.14 python3.13 python3.12 python3.11 python3.10 python3.9; do
-    if command -v "$candidate" &>/dev/null; then
-        PYTHON="$candidate"
-        break
-    fi
-done
-
-[[ -z "$PYTHON" ]] && err "Python 3.9+ is required."
+ensure_env() {
+    [[ -n "$PYTHON" ]] && return 0
+    orbit_bootstrap "$@" || err "Setup failed (see above). Fix it and re-run:  ./run_local.sh setup"
+    PYTHON="$ORBIT_PYTHON"
+}
 
 # ── Ensure Model Exists ───────────────────────────────────────────────────────
 ensure_model() {
+    ensure_env
     MODEL_ARTIFACT="$PROJECT_ROOT/model/artifacts/base_model.joblib"
     if [[ ! -f "$MODEL_ARTIFACT" ]]; then
         info "Model not found. Training base model first..."
@@ -62,79 +66,99 @@ ensure_model() {
 }
 
 # ── Start local services ──────────────────────────────────────────────────────
-start_local() {
+pid_alive() { [[ -f "$1" ]] && kill -0 "$(cat "$1")" 2>/dev/null; }
+
+systemd_daemon_active() {
+    command -v systemctl &>/dev/null && systemctl --user is-active --quiet orbit.service 2>/dev/null
+}
+
+start_daemon() {
     ensure_model
-
-    # Check if daemon is already running
-    if [[ -f "$DAEMON_PID" ]]; then
-        PID=$(cat "$DAEMON_PID")
-        if kill -0 "$PID" 2>/dev/null; then
-            warn "Orbit Daemon is already running (PID: $PID)."
-        else
-            rm -f "$DAEMON_PID"
-        fi
+    if systemd_daemon_active; then
+        warn "orbit.service (systemd) is already running — not starting a second daemon."
+        return 0
     fi
-
-    # Check if tray is already running
-    if [[ -f "$TRAY_PID" ]]; then
-        PID=$(cat "$TRAY_PID")
-        if kill -0 "$PID" 2>/dev/null; then
-            warn "Orbit Tray is already running (PID: $PID)."
-        else
-            rm -f "$TRAY_PID"
-        fi
+    if pid_alive "$DAEMON_PID"; then
+        warn "Orbit Daemon is already running (PID: $(cat "$DAEMON_PID"))."
+        return 0
     fi
-
-    # Start Daemon (starts in background, writes logs to data/runtime/sandbox.log)
-    if [[ ! -f "$DAEMON_PID" ]]; then
-        info "Starting Orbit Daemon in background (real data → sandbox.db)..."
-        "$PYTHON" "$PROJECT_ROOT/tools/powerlayer_daemon.py" --live --interval 7 --db "$PROJECT_ROOT/data/runtime/sandbox.db" > /dev/null 2>&1 &
-        echo $! > "$DAEMON_PID"
-        ok "Daemon started (PID: $(cat "$DAEMON_PID")). Logs: data/runtime/sandbox.log"
-    fi
-
-    # Start Tray (if X/Wayland display available)
-    if [[ ! -f "$TRAY_PID" ]]; then
-        if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]; then
-            info "Starting Orbit Tray in background (reads sandbox.db)..."
-            export POWERLAYER_ROOT="$PROJECT_ROOT"
-            TRAY_LOG="$PROJECT_ROOT/data/runtime/tray.log"
-            "$PYTHON" "$PROJECT_ROOT/cli/tray.py" --db "$PROJECT_ROOT/data/runtime/sandbox.db" >> "$TRAY_LOG" 2>&1 &
-            echo $! > "$TRAY_PID"
-            ok "Tray started (PID: $(cat "$TRAY_PID"))."
-        else
-            warn "No display detected. Skipping Tray launch."
-        fi
+    rm -f "$DAEMON_PID"
+    info "Starting Orbit Daemon in background (real data → sandbox.db)..."
+    # --live = default to enforcement; the tray / `orbit mode` toggle overrides it.
+    "$PYTHON" "$PROJECT_ROOT/tools/powerlayer_daemon.py" --live --db "$PROJECT_ROOT/data/runtime/sandbox.db" \
+        >> "$PID_DIR/daemon.stderr.log" 2>&1 &
+    local pid=$!
+    sleep 1.5
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "$pid" > "$DAEMON_PID"
+        ok "Daemon started (PID: $pid). Log: data/runtime/ (see logging.log_file in config.yaml)"
+    else
+        err "Daemon exited immediately — see $PID_DIR/daemon.stderr.log"
     fi
 }
 
-# ── Stop local services ───────────────────────────────────────────────────────
-stop_local() {
-    # Stop Tray
-    if [[ -f "$TRAY_PID" ]]; then
-        PID=$(cat "$TRAY_PID")
-        if kill -0 "$PID" 2>/dev/null; then
-            info "Stopping Orbit Tray (PID: $PID)..."
-            kill "$PID" || kill -9 "$PID"
-            ok "Tray stopped."
-        fi
-        rm -f "$TRAY_PID"
-    else
-        info "Tray was not running."
+start_tray() {
+    if pid_alive "$TRAY_PID"; then
+        warn "Orbit Tray is already running (PID: $(cat "$TRAY_PID"))."
+        return 0
     fi
+    rm -f "$TRAY_PID"
+    if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+        warn "No graphical session detected — skipping the tray (daemon still runs)."
+        return 0
+    fi
+    if ! "$PYTHON" -c 'import gi; gi.require_version("Gtk","3.0")' &>/dev/null; then
+        warn "Tray needs PyGObject/GTK3, which is not installed — run './run_local.sh setup'."
+        return 0
+    fi
+    info "Starting Orbit Tray in background (reads sandbox.db)..."
+    "$PYTHON" "$PROJECT_ROOT/cli/tray.py" --db "$PROJECT_ROOT/data/runtime/sandbox.db" \
+        >> "$PID_DIR/tray.log" 2>&1 &
+    local pid=$!
+    sleep 1.5
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "$pid" > "$TRAY_PID"
+        ok "Tray started (PID: $pid)."
+    else
+        warn "Tray exited immediately — last lines of $PID_DIR/tray.log:"
+        tail -n 5 "$PID_DIR/tray.log" | sed 's/^/        /'
+    fi
+}
 
-    # Stop Daemon
-    if [[ -f "$DAEMON_PID" ]]; then
-        PID=$(cat "$DAEMON_PID")
-        if kill -0 "$PID" 2>/dev/null; then
-            info "Stopping Orbit Daemon (PID: $PID)..."
-            kill "$PID" || kill -9 "$PID"
-            ok "Daemon stopped."
-        fi
-        rm -f "$DAEMON_PID"
-    else
-        info "Daemon was not running."
+start_local() { ensure_env; start_daemon; start_tray; }
+
+# Stop a process politely, wait for it, then force. Returns 1 if it had to be killed.
+stop_pidfile() {
+    local file=$1 name=$2
+    if ! pid_alive "$file"; then
+        rm -f "$file"; info "$name was not running."; return 0
     fi
+    local pid; pid=$(cat "$file")
+    info "Stopping $name (PID: $pid)..."
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+    if kill -0 "$pid" 2>/dev/null; then
+        warn "$name did not exit in 10s — killing it."
+        kill -KILL "$pid" 2>/dev/null || true
+        rm -f "$file"; return 1
+    fi
+    rm -f "$file"; ok "$name stopped."
+}
+
+cleanup_restrictions() {
+    ensure_env --quiet
+    "$PYTHON" "$PROJECT_ROOT/tools/powerlayer_daemon.py" --cleanup --db "$PROJECT_ROOT/data/runtime/sandbox.db"
+}
+
+stop_daemon() {
+    if ! stop_pidfile "$DAEMON_PID" "Orbit Daemon"; then
+        cleanup_restrictions   # it was SIGKILLed: undo anything it left throttled
+    fi
+}
+
+stop_local() {
+    stop_pidfile "$TRAY_PID" "Orbit Tray" || true
+    stop_daemon
 }
 
 # ── Usage / Help ──────────────────────────────────────────────────────────────
@@ -143,12 +167,15 @@ usage() {
     echo -e "Usage: ./run_local.sh ${BOLD}COMMAND${RESET} [args]"
     echo ""
     echo -e "  ${BOLD}Core Commands:${RESET}"
+    echo -e "    setup                 Check/install everything Orbit needs (asks before sudo)"
     echo -e "    start                 Start real local background daemon & tray (sandbox.db)"
     echo -e "    start --demo          Launch simulated visual dashboard (auto-seeds, demo.db)"
     echo -e "    stop                  Stop background daemon & tray"
     echo -e "    restart               Restart background services"
+    echo -e "    restart-daemon        Restart only the daemon (used by the tray)"
+    echo -e "    cleanup               Undo any throttling left behind by a crashed daemon"
     echo -e "    benchmark             Run A/B battery saving benchmark test"
-    echo -e "    test                  Run the full 111 unit test suite"
+    echo -e "    test                  Run the unit test suite"
     echo -e "    e2e                   Run the quick 6-step model pipeline check"
     echo ""
     echo -e "  ${BOLD}CLI Commands (sandbox.db / local test):${RESET}"
@@ -168,7 +195,16 @@ usage() {
 # ── Execute Commands ──────────────────────────────────────────────────────────
 COMMAND="${1:-}"
 
+# Every command except help/setup/stop needs the Python environment.
 case "$COMMAND" in
+    ""|-h|--help|help|setup|stop) ;;
+    *) ensure_env ;;
+esac
+
+case "$COMMAND" in
+    setup)
+        orbit_bootstrap --force "${@:2}" || exit 1
+        ;;
     start)
         if [[ "${2:-}" == "--demo" ]]; then
             info "Auto-seeding demo database first..."
@@ -185,15 +221,21 @@ case "$COMMAND" in
         ;;
     restart)
         stop_local
-        sleep 1
         start_local
+        ;;
+    restart-daemon)
+        stop_daemon
+        start_daemon
+        ;;
+    cleanup)
+        cleanup_restrictions
         ;;
     benchmark|eval)
         ensure_model
         "$PYTHON" "$PROJECT_ROOT/evaluation/benchmark.py" "${@:2}"
         ;;
     test)
-        info "Running PowerLayer Unit Test Suite..."
+        info "Running Orbit Unit Test Suite..."
         errors=0
         for test_file in "$PROJECT_ROOT"/tests/test_*.py; do
             info "Running $(basename "$test_file")..."

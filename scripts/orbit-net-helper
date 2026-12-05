@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# orbit-net-helper — the ONLY privileged piece of Orbit (optional).
+#
+# Installed root-owned to /usr/local/libexec/orbit/orbit-net-helper by
+# `./install.sh --with-network`, with a sudoers rule that allows exactly this
+# file (never a wildcard `tc *`).  Every argument is validated; it can only:
+#
+#   setup    IFACE RATE        add an HTB root (default class = unlimited) + fw filter
+#   add      IFACE CGROUP      mark egress packets of one cgroup v2 path (nftables)
+#   del      IFACE CGROUP      remove that mark
+#   teardown IFACE             remove everything Orbit added
+#   status   IFACE             print what is installed
+#
+# Per-app shaping on cgroup v2: nftables `socket cgroupv2` sets fwmark 0x4f52
+# on packets from the app's cgroup; `tc filter … fw` sends that mark to the
+# rate-limited HTB class 1:20.  Everything else uses class 1:10 (unlimited).
+# It never replaces a root qdisc the user configured themselves.
+set -euo pipefail
+
+MARK=0x4f52
+TABLE=orbit
+
+die() { echo "orbit-net-helper: $*" >&2; exit 2; }
+
+[[ $EUID -eq 0 ]] || die "must run as root"
+command -v tc  >/dev/null || die "tc (iproute2) not installed"
+command -v nft >/dev/null || die "nft (nftables) not installed"
+
+verb=${1:-}; iface=${2:-}
+[[ "$iface" =~ ^[A-Za-z0-9_.:-]{1,15}$ ]] || die "bad interface name"
+[[ -e "/sys/class/net/$iface" ]] || die "no such interface: $iface"
+
+root_kind() { tc qdisc show dev "$iface" root | awk 'NR==1{print $2}'; }
+ours() { tc class show dev "$iface" classid 1:20 2>/dev/null | grep -q htb; }
+
+valid_cgroup() {
+    local cg=$1
+    [[ "$cg" =~ ^[A-Za-z0-9@._:/\\-]{1,400}$ ]] || die "bad cgroup path"
+    [[ "$cg" != *..* ]] || die "bad cgroup path"
+    [[ -d "/sys/fs/cgroup/${cg#/}" ]] || die "cgroup does not exist: $cg"
+}
+
+case "$verb" in
+setup)
+    rate=${3:-}
+    [[ "$rate" =~ ^[0-9]{1,7}(bit|kbit|mbit|gbit)$ ]] || die "bad rate"
+    if ours; then
+        tc class change dev "$iface" parent 1: classid 1:20 htb rate "$rate" ceil "$rate"
+        exit 0
+    fi
+    case "$(root_kind)" in
+        noqueue|mq|fq_codel|pfifo_fast|fq|"") ;;
+        *) die "interface $iface has a custom root qdisc ($(root_kind)); refusing to replace it" ;;
+    esac
+    tc qdisc replace dev "$iface" root handle 1: htb default 10
+    tc class add dev "$iface" parent 1: classid 1:10 htb rate 10gbit ceil 10gbit
+    tc class add dev "$iface" parent 1: classid 1:20 htb rate "$rate" ceil "$rate"
+    tc qdisc add dev "$iface" parent 1:10 fq_codel
+    tc qdisc add dev "$iface" parent 1:20 fq_codel
+    tc filter add dev "$iface" parent 1: protocol all prio 1 handle "$MARK" fw flowid 1:20
+    nft add table inet "$TABLE"
+    nft add chain inet "$TABLE" out '{ type filter hook output priority mangle; policy accept; }'
+    ;;
+add)
+    cg=${3:-}; valid_cgroup "$cg"; cg=${cg#/}
+    level=$(awk -F/ '{print NF}' <<<"$cg")
+    nft list chain inet "$TABLE" out 2>/dev/null | grep -qF "\"orbit:$cg\"" && exit 0
+    nft add rule inet "$TABLE" out socket cgroupv2 level "$level" "\"$cg\"" \
+        meta mark set "$MARK" comment "\"orbit:$cg\""
+    ;;
+del)
+    cg=${3:-}; [[ "$cg" =~ ^[A-Za-z0-9@._:/\\-]{1,400}$ ]] || die "bad cgroup path"; cg=${cg#/}
+    nft -a list chain inet "$TABLE" out 2>/dev/null \
+        | grep -F "\"orbit:$cg\"" | sed -n 's/.*# handle \([0-9]\+\)$/\1/p' \
+        | while read -r h; do nft delete rule inet "$TABLE" out handle "$h"; done
+    ;;
+teardown)
+    nft delete table inet "$TABLE" 2>/dev/null || true
+    if ours; then tc qdisc del dev "$iface" root; fi
+    ;;
+status)
+    ours && echo "tc: installed on $iface" || echo "tc: not installed on $iface"
+    nft list table inet "$TABLE" 2>/dev/null || echo "nft: no orbit table"
+    ;;
+*) die "usage: setup|add|del|teardown|status IFACE [ARG]" ;;
+esac

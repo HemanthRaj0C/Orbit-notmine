@@ -52,6 +52,11 @@ logger = logging.getLogger(__name__)
 # ── Project root ───────────────────────────────────────────────────────────────
 _HERE = Path(__file__).resolve().parent
 _PROJECT_ROOT = _HERE.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from collector.battery import find_batteries, read_battery  # noqa: E402
+from core.paths import DAEMON_PID, DAEMON_UNIT              # noqa: E402
 _REPORT_PATH = _PROJECT_ROOT / "data" / "runtime" / "evaluation_report.md"
 _RESULTS_JSON = _PROJECT_ROOT / "data" / "runtime" / "benchmark_results.json"
 
@@ -61,38 +66,13 @@ _RESULTS_JSON = _PROJECT_ROOT / "data" / "runtime" / "benchmark_results.json"
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _find_battery() -> Optional[Path]:
-    """Return the sysfs path for BAT2."""
-    bat2 = Path("/sys/class/power_supply/BAT2")
-    if (bat2 / "capacity").exists():
-        return bat2
-    return None
+    """First system battery (BAT0/BAT1/…); see collector/battery.py."""
+    bats = find_batteries()
+    return bats[0] if bats else None
 
 
 def _read_battery_pct(bat_path: Path) -> Optional[float]:
-    try:
-        return float((bat_path / "capacity").read_text().strip())
-    except Exception:
-        return None
-
-
-def _read_power_now_uw(bat_path: Path) -> Optional[float]:
-    """Return instantaneous power draw in µW (if available)."""
-    for name in ("power_now", "current_now"):
-        p = bat_path / name
-        if p.exists():
-            try:
-                val = float(p.read_text().strip())
-                if name == "current_now":
-                    # current_now is in µA; need voltage_now in µV to get µW
-                    v_path = bat_path / "voltage_now"
-                    if v_path.exists():
-                        v = float(v_path.read_text().strip())
-                        return val * v / 1_000_000   # µA × µV / 1e6 = µW
-                    return None
-                return val   # power_now already in µW
-            except Exception:
-                continue
-    return None
+    return read_battery([bat_path]).percent
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -115,58 +95,73 @@ def _linreg_slope(xs: list[float], ys: list[float]) -> float:
 # Measurement phase
 # ─────────────────────────────────────────────────────────────────────────────
 
+class ChargerConnected(RuntimeError):
+    pass
+
+
 def measure_phase(
     phase_name: str,
     duration_s: int,
     sample_interval: int,
     bat_path: Path,
+    allow_ac: bool = False,
 ) -> dict:
     """
-    Collect battery readings for `duration_s` seconds, every `sample_interval` s.
-    Returns a dict with drain_rate_pct_per_hour, samples, etc.
+    Sample the battery every `sample_interval` s for `duration_s` s.
+
+    Drain is the least-squares slope of the ENERGY counter (Wh) when the
+    battery exposes energy_now/charge_now — far more precise than the integer
+    `capacity` file, which moves in 1 % steps (a 10-minute phase often shows
+    0–2 %, i.e. mostly quantisation noise).  Percent slope is reported too.
+    Raises ChargerConnected if AC power appears mid-phase (unless allow_ac).
     """
     logger.info("[%s] Measuring for %ds (sample every %ds)…", phase_name, duration_s, sample_interval)
 
-    samples = []       # (elapsed_s, battery_pct)
-    power_samples = [] # instantaneous µW readings
-    start_ts = time.time()
-    deadline = start_ts + duration_s
+    samples: list[tuple[float, float]] = []        # (elapsed_s, percent)
+    energy: list[tuple[float, float]] = []         # (elapsed_s, Wh)
+    power_samples: list[float] = []                # W
+    start = time.monotonic()
+    deadline = start + duration_s
 
-    while time.time() < deadline:
-        elapsed = time.time() - start_ts
-        pct = _read_battery_pct(bat_path)
-        pw  = _read_power_now_uw(bat_path)
-        if pct is not None:
-            samples.append((elapsed, pct))
-        if pw is not None:
-            power_samples.append(pw)
-
-        remaining = deadline - time.time()
-        wait = min(sample_interval, max(0, remaining))
-        if wait > 0:
-            time.sleep(wait)
+    while True:
+        elapsed = time.monotonic() - start
+        r = read_battery([bat_path])
+        if r.on_ac and not allow_ac:
+            raise ChargerConnected(f"{phase_name}: charger connected — measurement aborted")
+        if r.percent is not None:
+            samples.append((elapsed, r.percent))
+        if r.energy_wh is not None:
+            energy.append((elapsed, r.energy_wh))
+        if r.power_w:
+            power_samples.append(r.power_w)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(sample_interval, remaining))
 
     if len(samples) < 2:
         logger.warning("[%s] Too few samples (%d) — results unreliable.", phase_name, len(samples))
         return {"phase": phase_name, "drain_rate_pct_per_hour": None, "samples": samples}
 
-    xs = [s[0] for s in samples]
-    ys = [s[1] for s in samples]
-    slope_per_sec = _linreg_slope(xs, ys)       # %/s  (negative = draining)
-    drain_per_hour = -slope_per_sec * 3600       # positive = drain rate
-
-    avg_power_w = (sum(power_samples) / len(power_samples) / 1e6) if power_samples else None
+    slope_pct = _linreg_slope([x for x, _ in samples], [y for _, y in samples])
+    drain_pct_h = max(0.0, -slope_pct * 3600)
+    drain_w = None
+    if len(energy) >= 2:
+        slope_wh = _linreg_slope([x for x, _ in energy], [y for _, y in energy])
+        drain_w = max(0.0, -slope_wh * 3600)                   # Wh/s × 3600 = W
+    avg_power_w = (sum(power_samples) / len(power_samples)) if power_samples else drain_w
 
     return {
-        "phase":                 phase_name,
-        "duration_s":            duration_s,
-        "n_samples":             len(samples),
-        "start_pct":             samples[0][1],
-        "end_pct":               samples[-1][1],
-        "drain_rate_pct_per_hour": max(0.0, drain_per_hour),
-        "avg_power_w":           avg_power_w,
-        "samples":               samples,
-        "ts":                    datetime.now().isoformat(),
+        "phase":                   phase_name,
+        "duration_s":              duration_s,
+        "n_samples":               len(samples),
+        "start_pct":               samples[0][1],
+        "end_pct":                 samples[-1][1],
+        "drain_rate_pct_per_hour": drain_pct_h,
+        "drain_w":                 drain_w,
+        "avg_power_w":             avg_power_w,
+        "samples":                 samples,
+        "ts":                      datetime.now().isoformat(),
     }
 
 
@@ -250,9 +245,9 @@ def generate_report(
                 f"| Est. runtime (full charge) | {100/b:.1f}h | {100/a:.1f}h | **+{extra_min:.0f} min** |",
             ]
 
-            if baseline.get("avg_power_w") and active.get("avg_power_w"):
-                bw = baseline["avg_power_w"]
-                aw = active["avg_power_w"]
+            if baseline.get("drain_w") and active.get("drain_w"):
+                bw = baseline["drain_w"]
+                aw = active["drain_w"]
                 lines.append(
                     f"| Avg power draw | {bw:.2f}W | {aw:.2f}W | **{(bw-aw)/bw*100:.1f}%** |"
                 )
@@ -313,7 +308,8 @@ def generate_report(
     lines += [
         "---",
         "",
-        "> **Methodology**: Drain rate calculated via linear regression (OLS) on sysfs capacity samples.",
+        "> **Methodology**: Drain = least-squares slope of the battery energy counter (W) and of",
+        "> the capacity percentage (%/h), sampled from sysfs. Both phases must run on battery.",
         "> Short measurement windows and AC power may reduce accuracy.",
         "> Run for at least 10 minutes per phase for reliable results.",
     ]
@@ -325,86 +321,64 @@ def generate_report(
 # Daemon control helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _systemd_active() -> bool:
+    try:
+        r = subprocess.run(["systemctl", "--user", "is-active", DAEMON_UNIT],
+                           capture_output=True, text=True, timeout=5)
+        return r.stdout.strip() == "active"
+    except Exception:
+        return False
+
+
+def _systemd_installed() -> bool:
+    try:
+        r = subprocess.run(["systemctl", "--user", "cat", DAEMON_UNIT],
+                           capture_output=True, text=True, timeout=5)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _local_pid() -> Optional[int]:
+    try:
+        pid = int(DAEMON_PID.read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    except Exception:
+        return None
+
+
 def _daemon_running() -> bool:
-    try:
-        result = subprocess.run(
-            ["systemctl", "--user", "is-active", "orbit"],
-            capture_output=True, text=True, timeout=5
-        )
-        if result.stdout.strip() == "active":
-            return True
-    except Exception:
-        pass
-
-    # Check local run pid
-    pid_path = Path("data/runtime/daemon.pid")
-    if pid_path.exists():
-        try:
-            pid = int(pid_path.read_text().strip())
-            os.kill(pid, 0)
-            return True
-        except Exception:
-            pass
-    return False
+    return _systemd_active() or _local_pid() is not None
 
 
-def _daemon_stop() -> None:
+def _daemon_stop() -> bool:
+    """Stop whichever Orbit daemon runs (systemd unit or run_local.sh). True if stopped."""
     logger.info("Stopping Orbit daemon...")
-    # 1. Try systemd
-    try:
-        subprocess.run(
-            ["systemctl", "--user", "stop", "orbit"],
-            capture_output=True, timeout=10
-        )
-    except Exception:
-        pass
-
-    # 2. Try local daemon PID
-    pid_path = Path("data/runtime/daemon.pid")
-    if pid_path.exists():
-        try:
-            pid = int(pid_path.read_text().strip())
-            os.kill(pid, 2)  # SIGINT for clean exit
-            for _ in range(5):
-                time.sleep(1)
-                try:
-                    os.kill(pid, 0)
-                except OSError:
-                    break
-        except Exception:
-            pass
+    if _systemd_active():
+        subprocess.run(["systemctl", "--user", "stop", DAEMON_UNIT], capture_output=True, timeout=30)
+    pid = _local_pid()
+    if pid:
+        os.kill(pid, 15)        # SIGTERM: the daemon releases everything on exit
+        for _ in range(50):
+            time.sleep(0.2)
+            if _local_pid() is None:
+                break
+    stopped = not _daemon_running()
+    if not stopped:
+        logger.error("Orbit daemon is still running — the baseline would be invalid.")
+    return stopped
 
 
-def _daemon_start() -> None:
+def _daemon_start() -> bool:
     logger.info("Starting Orbit daemon...")
-    # 1. Try systemd if service loaded
-    has_systemd = False
-    try:
-        res = subprocess.run(
-            ["systemctl", "--user", "list-unit-files", "orbit.service"],
-            capture_output=True, text=True, timeout=5
-        )
-        if "orbit.service" in res.stdout:
-            has_systemd = True
-    except Exception:
-        pass
-
-    if has_systemd:
-        try:
-            subprocess.run(["systemctl", "--user", "start", "orbit"], timeout=10)
-            time.sleep(3)
-            return
-        except Exception:
-            pass
-
-    # 2. Fallback: local run_local.sh start
-    local_run = Path("run_local.sh")
-    if local_run.exists():
-        try:
-            subprocess.run(["./run_local.sh", "start"], capture_output=True, timeout=10)
-            time.sleep(3)
-        except Exception as e:
-            logger.error("Failed to start local daemon: %s", e)
+    if _systemd_installed():
+        subprocess.run(["systemctl", "--user", "start", DAEMON_UNIT], timeout=30)
+    else:
+        subprocess.run([str(_PROJECT_ROOT / "run_local.sh"), "restart-daemon"],
+                       capture_output=True, timeout=60)
+    time.sleep(3)
+    return _daemon_running()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -435,6 +409,8 @@ def main(argv: list[str] | None = None) -> None:
         "--report-only", action="store_true",
         help="Re-generate report from saved JSON results (no new measurement)"
     )
+    parser.add_argument("--allow-ac", action="store_true",
+                        help="measure even on AC power (results are meaningless; for testing)")
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args(argv)
 
@@ -472,24 +448,25 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(1)
 
     logger.info("Battery found: %s  (%.0f%%)", bat.name, _read_battery_pct(bat) or 0)
+    if read_battery([bat]).on_ac and not args.allow_ac:
+        logger.error("The charger is connected. Unplug it and re-run "
+                     "(drain cannot be measured on AC power).")
+        sys.exit(1)
+    try:
+        from core.config import load_config
+        from core.state import effective_shadow
+        if effective_shadow(load_config()[0]):
+            logger.warning("Orbit is in SHADOW mode — Phase B will not enforce anything, "
+                           "so both phases measure the same thing. Run `orbit mode live` first.")
+    except Exception:
+        pass
 
     duration_s = args.duration * 60
     db_path = Path(args.db)
 
     # Dynamically select db path if default is used and systemd is installed
     if args.db == str(_PROJECT_ROOT / "data" / "runtime" / "sandbox.db"):
-        has_systemd = False
-        try:
-            res = subprocess.run(
-                ["systemctl", "--user", "list-unit-files", "orbit.service"],
-                capture_output=True, text=True, timeout=5
-            )
-            if "orbit.service" in res.stdout:
-                has_systemd = True
-        except Exception:
-            pass
-
-        if has_systemd:
+        if _systemd_installed():
             db_path = _PROJECT_ROOT / "data" / "runtime" / "powerlayer.db"
             logger.info("Systemd service detected. Benchmarking on production DB: %s", db_path)
         else:
@@ -501,7 +478,8 @@ def main(argv: list[str] | None = None) -> None:
         logger.info("=" * 60)
         logger.info("PHASE A — Baseline (Orbit OFF)")
         logger.info("Stopping Orbit daemon…")
-        _daemon_stop()
+        if not _daemon_stop():
+            sys.exit(1)
 
         print(f"\n{'='*60}")
         print(f"  PHASE A — Baseline  ({args.duration} min, Orbit OFF)")
@@ -510,19 +488,23 @@ def main(argv: list[str] | None = None) -> None:
         print(f"{'='*60}\n")
         time.sleep(10)
 
-        baseline_result = measure_phase(
-            "Phase A — Baseline (Orbit OFF)",
-            duration_s,
-            args.sample_interval,
-            bat,
-        )
+        try:
+            baseline_result = measure_phase(
+                "Phase A — Baseline (Orbit OFF)", duration_s, args.sample_interval, bat,
+                allow_ac=args.allow_ac)
+        except ChargerConnected as exc:
+            logger.error("%s", exc)
+            _daemon_start()
+            sys.exit(1)
         logger.info("Phase A done. Drain: %.3f%%/hr", baseline_result.get("drain_rate_pct_per_hour", 0))
 
     # ── Phase B: Active ────────────────────────────────────────────────────────
     logger.info("=" * 60)
     logger.info("PHASE B — Active (Orbit ON)")
     logger.info("Starting Orbit daemon…")
-    _daemon_start()
+    if not _daemon_start():
+        logger.error("Could not start the Orbit daemon for Phase B.")
+        sys.exit(1)
 
     since_ts = int(time.time())
 
@@ -532,12 +514,13 @@ def main(argv: list[str] | None = None) -> None:
     print(f"{'='*60}\n")
     time.sleep(5)
 
-    active_result = measure_phase(
-        "Phase B — Orbit Active",
-        duration_s,
-        args.sample_interval,
-        bat,
-    )
+    try:
+        active_result = measure_phase(
+            "Phase B — Orbit Active", duration_s, args.sample_interval, bat,
+            allow_ac=args.allow_ac)
+    except ChargerConnected as exc:
+        logger.error("%s", exc)
+        sys.exit(1)
     logger.info("Phase B done. Drain: %.3f%%/hr", active_result.get("drain_rate_pct_per_hour", 0))
 
     # ── Throttle stats from DB ────────────────────────────────────────────────

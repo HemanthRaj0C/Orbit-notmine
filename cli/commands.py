@@ -12,6 +12,8 @@ Commands:
 
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
 import sys
 import time
@@ -42,6 +44,40 @@ def _open_db(db_path: Path) -> sqlite3.Connection:
     return get_connection(str(db_path))
 
 
+def _pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def daemon_health(conn: sqlite3.Connection) -> dict | None:
+    """Return the daemon heartbeat row (or None)."""
+    try:
+        r = conn.execute(
+            """SELECT pid, started_ts, last_cycle_ts, cycle, shadow_mode, capabilities,
+                      throttled_apps, battery_pct, on_ac, errors, message
+               FROM daemon_health WHERE id = 1""").fetchone()
+    except sqlite3.Error:
+        return None
+    if not r:
+        return None
+    keys = ["pid", "started_ts", "last_cycle_ts", "cycle", "shadow_mode", "capabilities",
+            "throttled_apps", "battery_pct", "on_ac", "errors", "message"]
+    h = dict(zip(keys, r))
+    for k in ("capabilities", "throttled_apps"):
+        try:
+            h[k] = json.loads(h[k] or ("{}" if k == "capabilities" else "[]"))
+        except ValueError:
+            h[k] = {} if k == "capabilities" else []
+    return h
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # status
 # ─────────────────────────────────────────────────────────────────────────────
@@ -66,19 +102,28 @@ def cmd_status(db_path: Path, limit: int = 20) -> None:
     kv("Action log entries",str(stats.get("action_log_entries", 0)))
     kv("Apps personalised", str(stats.get("apps_with_personalization", 0)))
 
-    # ── Shadow mode indicator ─────────────────────────────────────────────────
-    section("Mode")
-    try:
-        import yaml
-        cfg_path = _ROOT / "config.yaml"
-        with open(cfg_path) as f:
-            cfg = yaml.safe_load(f)
-        shadow = cfg.get("shadow_mode", True)
-    except Exception:
-        shadow = True
-    shadow_str = (yellow("SHADOW  (decisions logged, nothing enforced)")
-                  if shadow else green("LIVE  (enforcement active)"))
-    kv("shadow_mode", shadow_str)
+    # ── Daemon health + mode ──────────────────────────────────────────────────
+    section("Daemon")
+    health = daemon_health(conn)
+    if health is None:
+        print(red("  ✗ No heartbeat — the daemon has never run against this database."))
+    else:
+        age = now - (health["last_cycle_ts"] or 0)
+        alive = health["message"] != "stopped" and age < 180 and _pid_alive(health["pid"])
+        kv("state", green(f"running (pid {health['pid']}, last cycle {fmt_age(health['last_cycle_ts'])})")
+           if alive else red(f"NOT running (last seen {fmt_age(health['last_cycle_ts'])})"))
+        kv("mode", yellow("SHADOW  (decisions logged, nothing enforced)") if health["shadow_mode"]
+           else green("LIVE  (enforcement active)"))
+        caps = health["capabilities"] or {}
+        kv("foreground", caps.get("foreground") or red("not detected — Orbit will not throttle"))
+        kv("idle", caps.get("idle") or dim("unknown"))
+        kv("cpu/io throttling", caps.get("cpu", "—"))
+        kv("network throttling", caps.get("network", "—"))
+        kv("throttled now", ", ".join(health["throttled_apps"]) or dim("none"))
+        if health["battery_pct"] is not None:
+            kv("battery", f"{health['battery_pct']:.1f}%" + (dim("  (on AC)") if health["on_ac"] else ""))
+        if health["errors"]:
+            kv("cycle errors", red(str(health["errors"])))
 
     # ── Recent events ─────────────────────────────────────────────────────────
     section("Recent Collector Events")
@@ -214,8 +259,8 @@ def cmd_explain(db_path: Path, app_name: str, limit: int = 10) -> None:
             SELECT timestamp, pid, predicted_label, confidence,
                    action_taken, reason, shadow_mode, enforcer_cmd
             FROM   action_log
-            WHERE  app_name = ?
-            ORDER  BY timestamp DESC
+            WHERE  app_name = ? COLLATE NOCASE
+            ORDER  BY timestamp DESC, id DESC
             LIMIT  ?
             """,
             (app_name, limit),
@@ -262,7 +307,7 @@ def cmd_explain(db_path: Path, app_name: str, limit: int = 10) -> None:
             """
             SELECT hour_bucket, avg_cpu_pct, total_net_bytes, event_count
             FROM   events_hourly
-            WHERE  app_name = ?
+            WHERE  app_name = ? COLLATE NOCASE
             ORDER  BY hour_bucket DESC
             LIMIT  24
             """,
@@ -285,21 +330,24 @@ def cmd_explain(db_path: Path, app_name: str, limit: int = 10) -> None:
     section("User corrections")
     try:
         corr = conn.execute(
-            "SELECT correction_factor, observation_count, last_updated_ts "
-            "FROM user_corrections WHERE app_name = ?",
+            "SELECT correction_factor, observation_count, last_updated_ts, mode "
+            "FROM user_corrections WHERE app_name = ? COLLATE NOCASE",
             (app_name,),
         ).fetchone()
     except Exception:
         corr = None
 
     if corr:
-        factor, obs, ts = corr
+        factor, obs, ts, mode = corr
         factor_desc = (
+            green("ALWAYS ALLOW (hard rule — never throttled)") if mode == "always-allow" else
+            red("ALWAYS THROTTLE (hard rule)") if mode == "always-throttle" else
             green("Protected (harder to throttle)")    if factor > 1.2 else
             red("Aggressive (easier to throttle)") if factor < 0.8 else
             dim("Default (no override)")
         )
-        kv("correction_factor", f"{factor:.2f}  {factor_desc}")
+        kv("override", factor_desc)
+        kv("correction_factor", f"{factor:.2f}")
         kv("observations",      str(obs))
         kv("last_updated",      fmt_datetime(ts) if ts else "—")
     else:
@@ -352,22 +400,23 @@ def cmd_override(
         conn.execute(
             """
             INSERT INTO user_corrections (app_name, correction_factor, observation_count,
-                                          last_updated_ts)
-            VALUES (?, ?, 1, ?)
+                                          last_updated_ts, mode)
+            VALUES (?, ?, 1, ?, ?)
             ON CONFLICT(app_name) DO UPDATE SET
                 correction_factor = excluded.correction_factor,
                 observation_count = observation_count + 1,
-                last_updated_ts   = excluded.last_updated_ts
+                last_updated_ts   = excluded.last_updated_ts,
+                mode              = excluded.mode
             """,
-            (app_name, factor, int(time.time())),
+            (app_name.lower(), factor, int(time.time()),
+             None if mode == "reset" else mode),
         )
-        conn.commit()
         print()
         print(green("  ✓") + bold(f"  Override saved for  {app_name}"))
         kv("Mode",   f"{label_str}  ({desc})")
         kv("Factor", f"{factor}")
         print()
-        print(dim("  Takes effect on next collector cycle (no restart needed)."))
+        print(dim("  Takes effect within a minute (no restart needed). Names are case-insensitive."))
         print(dim(f"  To view: orbit explain {app_name}"))
 
     except Exception as exc:
@@ -515,9 +564,9 @@ def cmd_report(db_path: Path, hours: int = 24) -> None:
     try:
         overrides = conn.execute(
             """
-            SELECT app_name, correction_factor, observation_count, last_updated_ts
+            SELECT app_name, correction_factor, observation_count, last_updated_ts, mode
             FROM   user_corrections
-            WHERE  observation_count > 0
+            WHERE  observation_count > 0 AND (mode IS NOT NULL OR correction_factor != 1.0)
             ORDER  BY last_updated_ts DESC
             """,
         ).fetchall()
@@ -527,8 +576,10 @@ def cmd_report(db_path: Path, hours: int = 24) -> None:
     if not overrides:
         print(dim("  (no overrides set)"))
     else:
-        for app, factor, obs, ts in overrides:
-            badge = (green("protected") if factor > 1.2 else
+        for app, factor, obs, ts, mode in overrides:
+            badge = (green("always-allow") if mode == "always-allow" else
+                     red("always-throttle") if mode == "always-throttle" else
+                     green("protected") if factor > 1.2 else
                      red("aggressive") if factor < 0.8 else
                      dim("default"))
             print(f"  {bold(f'{app:<20}')}  factor={factor:.2f}  [{badge}]  "
@@ -536,3 +587,61 @@ def cmd_report(db_path: Path, hours: int = 24) -> None:
 
     print()
     conn.close()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# mode
+# ─────────────────────────────────────────────────────────────────────────────
+
+def cmd_mode(mode: str | None) -> None:
+    """
+    Show or change the enforcement mode (written to data/runtime/state.json;
+    config.yaml is never rewritten).
+
+    orbit mode            # show
+    orbit mode shadow     # log decisions only (releases everything)
+    orbit mode live       # enforce
+    orbit mode pause      # temporarily enforce nothing
+    orbit mode resume     # undo pause
+    """
+    from core.config import load_config
+    from core.state import effective_shadow, read_state, write_state
+    if mode == "shadow":
+        write_state({"shadow_mode": True})
+    elif mode == "live":
+        write_state({"shadow_mode": False, "paused": False})
+    elif mode == "pause":
+        write_state({"paused": True})
+    elif mode == "resume":
+        write_state({"paused": False})
+    cfg, _ = load_config()
+    st = read_state()
+    shadow = effective_shadow(cfg, st)
+    state = ("PAUSED" if st.get("paused") else "SHADOW" if shadow else "LIVE")
+    print(f"  Orbit mode: {bold(state)}" + (dim("  (applies within one daemon cycle)") if mode else ""))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# purge
+# ─────────────────────────────────────────────────────────────────────────────
+
+def cmd_purge(db_path: Path, older_than_days: int | None, yes: bool) -> None:
+    """
+    Delete recorded usage history (privacy). Overrides are kept.
+
+    orbit purge --yes                 # delete all events + decisions
+    orbit purge --older-than 7 --yes  # keep the last 7 days
+    """
+    if not yes:
+        print(yellow("  Refusing without --yes. This deletes Orbit's usage history."))
+        sys.exit(2)
+    from storage.db import transaction
+    conn = _open_db(db_path)
+    cutoff = int(time.time()) - older_than_days * 86400 if older_than_days else 2**62
+    with transaction(conn):
+        n1 = conn.execute("DELETE FROM events WHERE timestamp < ?", (cutoff,)).rowcount
+        n2 = conn.execute("DELETE FROM events_hourly WHERE hour_bucket < ?", (cutoff,)).rowcount
+        n3 = conn.execute("DELETE FROM action_log WHERE timestamp < ?", (cutoff,)).rowcount
+    conn.execute("VACUUM")
+    conn.close()
+    print(green("  ✓") + f"  Deleted {n1} events, {n2} hourly buckets, {n3} decisions.")

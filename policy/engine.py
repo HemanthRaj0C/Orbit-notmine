@@ -6,15 +6,26 @@ The Policy Engine — the brain that turns a model prediction into a decision.
 Pipeline position:
     Collector → Model → [ Policy Engine ] → Enforcer → SQLite action_log
 
-Responsibilities:
-  1. Whitelist check  — system-critical apps are NEVER throttled
-  2. Shadow mode      — log decisions but call NO enforcer actions (safe default)
-  3. Confidence gate  — only act when the model is sufficiently certain
-     - Stricter threshold when there is little per-user history (cold-start)
-     - Relaxed threshold once enough observations have been collected
-  4. Correction layer — apply per-app user overrides before final decision
-  5. Decision logging — every decision (throttle / allow / skip) goes to action_log
-  6. Cooldown guard   — don't re-throttle an already-throttled app within N seconds
+Responsibilities (checked in this order):
+  1. Protection       — whitelist (exact or glob, case-insensitive) and
+                        app-identity protection (system/session services,
+                        compositor) → never throttled
+  2. Hard overrides   — `orbit override X --always-allow/--always-throttle`
+                        are rules, not hints: checked BEFORE the model
+  3. Safety context   — foreground app, app playing audio, fullscreen app →
+                        allow; unknown foreground (detection broken) → skip
+  4. Model + soft correction factor
+  5. Confidence gate  — stricter threshold during cold-start
+  6. Shadow mode      — log "would throttle" but never act
+  7. Decision logging — to action_log (callers may batch/filter via log=False)
+
+Every Decision also carries a `vote` for the per-app state machine
+(policy/state_machine.py), which owns hysteresis and the actual
+throttle/release transitions:
+  "throttle" → counts towards throttling
+  "allow"    → counts towards releasing
+  "release"  → release immediately (foreground, audio, protected, override)
+  "hold"     → keep the current state (low confidence)
 
 Decision outcomes:
   "allow"    → model says active_needed; do nothing
@@ -24,6 +35,7 @@ Decision outcomes:
 
 from __future__ import annotations
 
+import fnmatch
 import logging
 import sqlite3
 import time
@@ -46,6 +58,7 @@ class Decision:
     reason:      str          # human-readable explanation for CLI
     timestamp:   int = field(default_factory=lambda: int(time.time()))
     shadow_mode: bool = False
+    vote:        str = "hold"     # throttle | allow | release | hold
 
 
 # ── Policy Engine ─────────────────────────────────────────────────────────────
@@ -77,26 +90,43 @@ class PolicyEngine:
         self._model     = model
         self._corrector = corrector
 
-        # Whitelist: never throttle these
-        self._whitelist: frozenset[str] = frozenset(
-            [x.lower() for x in config.get("whitelist", [])]
-        )
+        # Whitelist: never throttle these (exact names or globs like "systemd*")
+        self.set_whitelist(list(config.get("whitelist", [])) + list(config.get("extra_whitelist", [])))
 
         # Confidence thresholds
         self._conf_threshold       = float(config.get("confidence_threshold", 0.90))
         self._fresh_conf_threshold = float(config.get("fresh_start_confidence_threshold", 0.97))
         self._min_obs              = int(config.get("min_observations_for_personalization", 20))
 
-        # Cooldown: don't re-throttle same PID within N seconds
-        self._cooldown_seconds = int(config.get("cooldown_seconds", 60))
-        self._last_throttled:  dict[int, float] = {}   # pid → timestamp
+        # Fail-safe: when the foreground app cannot be detected, don't throttle.
+        self._require_fg = bool(config.get("require_foreground_detection", True))
 
         logger.info(
             "PolicyEngine ready. shadow=%s  whitelist=%d apps  "
             "conf_threshold=%.2f  fresh_threshold=%.2f",
-            shadow, len(self._whitelist),
+            shadow, len(self._whitelist) + len(self._whitelist_globs),
             self._conf_threshold, self._fresh_conf_threshold,
         )
+
+    # ── Configuration ─────────────────────────────────────────────────────────
+
+    def set_whitelist(self, names: list[str]) -> None:
+        names = [str(x).lower() for x in names if str(x).strip()]
+        self._whitelist = frozenset(n for n in names if not any(c in n for c in "*?["))
+        self._whitelist_globs = tuple(n for n in names if any(c in n for c in "*?["))
+
+    def update_config(self, config: dict[str, Any]) -> None:
+        """Apply a reloaded `policy` config section without restarting."""
+        self.set_whitelist(list(config.get("whitelist", [])) + list(config.get("extra_whitelist", [])))
+        self._conf_threshold = float(config.get("confidence_threshold", self._conf_threshold))
+        self._fresh_conf_threshold = float(
+            config.get("fresh_start_confidence_threshold", self._fresh_conf_threshold))
+        self._min_obs = int(config.get("min_observations_for_personalization", self._min_obs))
+        self._require_fg = bool(config.get("require_foreground_detection", self._require_fg))
+
+    def is_whitelisted(self, app: str) -> bool:
+        low = app.lower()
+        return low in self._whitelist or any(fnmatch.fnmatchcase(low, g) for g in self._whitelist_globs)
 
     # ── Public interface ──────────────────────────────────────────────────────
 
@@ -105,77 +135,86 @@ class PolicyEngine:
         event:         dict[str, Any],
         cpu_history:   list[float] | None = None,
         history_count: int = 0,
+        log:           bool = True,
     ) -> Decision:
         """
-        Make and log a policy decision for one process event.
+        Make (and by default log) a policy decision for one app/process event.
 
-        Parameters
-        ----------
-        event         : collector event dict (app_name, pid, cpu_pct, …)
-        cpu_history   : last ≤3 cpu_pct_relative values for trend feature
-        history_count : total events seen for this app in the DB
+        Optional event keys set by the daemon's app-identity layer:
+          protected (str)       reason the app must never be throttled
+          foreground (bool)     app owns the focused window
+          audio (bool)          app is playing sound
+          fullscreen (bool)     app is fullscreen
+          foreground_known (bool) False when no foreground provider works
 
-        Returns
-        -------
-        Decision dataclass with action ∈ {"allow", "throttle", "skip"}
+        Returns a Decision with action ∈ {"allow", "throttle", "skip"}.
         """
         app  = str(event.get("app_name", "unknown"))
         pid  = int(event.get("pid", 0))
+        mk = lambda *a, **k: self._make(*a, log=log, **k)   # noqa: E731
 
-        # ── 1. Whitelist check ────────────────────────────────────────────────
-        if app.lower() in self._whitelist:
-            return self._make(app, pid, "idle_likely", 1.0, "skip",
-                              f"whitelisted: {app} is always protected")
+        # ── 1. Protection ─────────────────────────────────────────────────────
+        if self.is_whitelisted(app):
+            return mk(app, pid, "protected", 1.0, "skip",
+                      f"whitelisted: {app} is always protected", vote="release")
+        if event.get("protected"):
+            return mk(app, pid, "protected", 1.0, "skip",
+                      f"protected: {event['protected']}", vote="release")
 
-        # ── 2. Get model prediction ───────────────────────────────────────────
-        raw_label, raw_conf = self._model.predict(
-            event, cpu_history=cpu_history, history_count=history_count
-        )
+        # ── 2. Hard user overrides ────────────────────────────────────────────
+        mode = self._corrector.get_mode(app) if hasattr(self._corrector, "get_mode") else None
+        if mode == "always-allow":
+            return mk(app, pid, "active_needed", 1.0, "allow",
+                      "user override: always-allow", vote="release")
 
-        # ── 3. Apply user correction ──────────────────────────────────────────
-        label, conf = self._corrector.apply(app, raw_label, raw_conf)
+        # ── 3. Safety context ─────────────────────────────────────────────────
+        if event.get("foreground"):
+            return mk(app, pid, "active_needed", 1.0, "allow", "foreground app", vote="release")
+        if event.get("audio"):
+            return mk(app, pid, "active_needed", 1.0, "allow", "playing audio", vote="release")
+        if event.get("fullscreen"):
+            return mk(app, pid, "active_needed", 1.0, "allow", "fullscreen", vote="release")
 
-        # ── 4. If model says active → always allow ────────────────────────────
-        if label == "active_needed":
-            return self._make(app, pid, label, conf, "allow",
-                              f"model: active_needed  conf={conf:.2f}")
+        if mode == "always-throttle":
+            label, conf, reason = "background_unused", 1.0, "user override: always-throttle"
+        else:
+            if self._require_fg and event.get("foreground_known") is False:
+                return mk(app, pid, "idle_likely", 0.0, "skip",
+                          "foreground app unknown (no detection provider) — not throttling",
+                          vote="release")
 
-        # ── 5. Confidence gate ────────────────────────────────────────────────
-        threshold = (
-            self._conf_threshold
-            if history_count >= self._min_obs
-            else self._fresh_conf_threshold
-        )
-        if conf < threshold:
-            return self._make(
-                app, pid, label, conf, "skip",
-                f"confidence too low ({conf:.2f} < {threshold:.2f}); "
-                f"history={history_count}/{self._min_obs} obs"
+            # ── 4. Model + soft correction ───────────────────────────────────
+            raw_label, raw_conf = self._model.predict(
+                event, cpu_history=cpu_history, history_count=history_count
             )
+            label, conf = self._corrector.apply(app, raw_label, raw_conf)
 
-        # ── 6. Cooldown guard ─────────────────────────────────────────────────
-        last = self._last_throttled.get(pid, 0.0)
-        if time.time() - last < self._cooldown_seconds:
-            return self._make(app, pid, label, conf, "skip",
-                              f"cooldown: last throttled {int(time.time()-last)}s ago")
+            if label == "active_needed":
+                return mk(app, pid, label, conf, "allow",
+                          f"model: active_needed  conf={conf:.2f}", vote="allow")
 
-        # ── 7. Shadow mode ────────────────────────────────────────────────────
+            # ── 5. Confidence gate ───────────────────────────────────────────
+            threshold = (
+                self._conf_threshold
+                if history_count >= self._min_obs
+                else self._fresh_conf_threshold
+            )
+            if conf < threshold:
+                return mk(
+                    app, pid, label, conf, "skip",
+                    f"confidence too low ({conf:.2f} < {threshold:.2f}); "
+                    f"history={history_count}/{self._min_obs} obs",
+                    vote="hold",
+                )
+            reason = f"label={label}  conf={conf:.2f}  history={history_count}"
+
+        # ── 6. Shadow mode ────────────────────────────────────────────────────
         if self._shadow:
-            d = Decision(
-                app_name=app, pid=pid,
-                label=label, confidence=conf,
-                action="skip",
-                reason=f"shadow_mode: would throttle  label={label}  conf={conf:.2f}",
-                shadow_mode=True,
-            )
-            # _log is called inside _make; build manually here to avoid double-write
-            self._log(d)
-            return d
+            return mk(app, pid, label, conf, "skip",
+                      f"shadow_mode: would throttle  {reason}", vote="throttle")
 
-        # ── 8. Throttle ───────────────────────────────────────────────────────
-        self._last_throttled[pid] = time.time()
-        return self._make(app, pid, label, conf, "throttle",
-                          f"label={label}  conf={conf:.2f}  history={history_count}")
+        # ── 7. Throttle vote ──────────────────────────────────────────────────
+        return mk(app, pid, label, conf, "throttle", reason, vote="throttle")
 
     # ── Internal helpers ──────────────────────────────────────────────────────
 
@@ -187,37 +226,50 @@ class PolicyEngine:
         conf:   float,
         action: str,
         reason: str,
+        *,
+        vote: str = "hold",
+        log: bool = True,
     ) -> Decision:
-        """Create a Decision and log it to action_log."""
+        """Create a Decision and (optionally) log it to action_log."""
         d = Decision(
             app_name=app, pid=pid,
             label=label, confidence=conf,
             action=action, reason=reason,
             shadow_mode=self._shadow,
+            vote=vote,
         )
-        self._log(d)
+        if log:
+            self._log(d)
         return d
 
-    def _log(self, d: Decision) -> None:
-        """Write a Decision to the action_log SQLite table."""
+    def _log(self, d: Decision, enforcer_cmd: str | None = None,
+             battery_before: float | None = None) -> None:
+        """Write a Decision to the action_log SQLite table (caller owns the transaction)."""
         try:
             self._conn.execute(
                 """
                 INSERT INTO action_log
                     (timestamp, app_name, pid, predicted_label,
-                     confidence, action_taken, reason, shadow_mode)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                     confidence, action_taken, reason, shadow_mode,
+                     enforcer_cmd, battery_before)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (d.timestamp, d.app_name, d.pid,
                  d.label, d.confidence,
                  d.action, d.reason,
-                 int(d.shadow_mode)),
+                 int(d.shadow_mode), enforcer_cmd, battery_before),
             )
-            self._conn.commit()
+            if self._conn.in_transaction and self._conn.isolation_level is not None:
+                self._conn.commit()
         except Exception as exc:
             logger.warning("action_log write failed: %s", exc)
 
     # ── Bulk processing ───────────────────────────────────────────────────────
+
+    def log_decision(self, d: Decision, enforcer_cmd: str | None = None,
+                     battery_before: float | None = None) -> None:
+        """Public logging hook for callers that decided with log=False."""
+        self._log(d, enforcer_cmd=enforcer_cmd, battery_before=battery_before)
 
     def process_snapshot(
         self,

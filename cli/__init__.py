@@ -25,7 +25,7 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT))
 
-from cli.commands import cmd_status, cmd_explain, cmd_override, cmd_report
+from cli.commands import cmd_status, cmd_explain, cmd_override, cmd_report, cmd_mode, cmd_purge
 
 
 DEFAULT_DB = _ROOT / "data" / "runtime" / "sandbox.db"
@@ -93,11 +93,11 @@ Examples:
     mode_group = p_override.add_mutually_exclusive_group(required=True)
     mode_group.add_argument(
         "--always-allow", dest="mode", action="store_const", const="always-allow",
-        help="Protect this app from throttling (correction_factor=3.0)",
+        help="Never throttle this app (hard rule, beats the model)",
     )
     mode_group.add_argument(
         "--always-throttle", dest="mode", action="store_const", const="always-throttle",
-        help="Be aggressive with this app (correction_factor=0.1)",
+        help="Throttle this app whenever it is in the background (hard rule)",
     )
     mode_group.add_argument(
         "--reset", dest="mode", action="store_const", const="reset",
@@ -113,6 +113,16 @@ Examples:
         "--hours", type=int, default=24,
         help="Time window to summarise (default: 24h)",
     )
+
+    # ── mode ──────────────────────────────────────────────────────────────────
+    p_mode = sub.add_parser("mode", help="Show or set enforcement mode (shadow/live/pause/resume)")
+    p_mode.add_argument("mode", nargs="?", choices=["shadow", "live", "pause", "resume"])
+
+    # ── purge ─────────────────────────────────────────────────────────────────
+    p_purge = sub.add_parser("purge", help="Delete recorded usage history (privacy)")
+    p_purge.add_argument("--older-than", type=int, default=None, metavar="DAYS",
+                         help="Only delete data older than DAYS days")
+    p_purge.add_argument("--yes", action="store_true", help="Confirm deletion")
 
     # ── benchmark ─────────────────────────────────────────────────────────────
     p_bench = sub.add_parser(
@@ -152,6 +162,10 @@ def main(argv: list[str] | None = None) -> None:
         cmd_override(db, app_name=args.app, mode=args.mode)
     elif args.command == "report":
         cmd_report(db, hours=args.hours)
+    elif args.command == "mode":
+        cmd_mode(args.mode)
+    elif args.command == "purge":
+        cmd_purge(db, args.older_than, args.yes)
     elif args.command == "benchmark":
         # Call benchmark's main with custom parameter array
         from evaluation.benchmark import main as run_bench

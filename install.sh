@@ -1,257 +1,204 @@
 #!/usr/bin/env bash
-# install.sh
+# install.sh — Orbit cross-distro installer
 # ─────────────────────────────────────────────────────────────────────────────
-# PowerLayer — Cross-distro Installer
+# Run as your NORMAL user (never with sudo — systemd user units, the venv and
+# the CLI all belong to you; sudo is only used for the optional network helper):
 #
-# Works on:
-#   Fedora / RHEL / CentOS Stream (dnf)
-#   Ubuntu / Debian / Linux Mint   (apt)
-#   Arch Linux / Manjaro           (pacman)
-#   openSUSE                       (zypper)
+#   ./install.sh                     # install / upgrade
+#   ./install.sh --with-network      # + optional per-app bandwidth limiting (asks for sudo once)
+#   ./install.sh --system-deps       # install missing distro packages without asking (still needs sudo)
+#   ./install.sh --uninstall         # remove services, CLI, helper (keeps your data)
 #
-# What this script does:
-#   1. Verify system requirements (Python ≥3.9, cgroups v2, systemd)
-#   2. Install missing Python dependencies
-#   3. Train the ML model if not already trained
-#   4. Register powerlayer and powerlayer-tray as user systemd services
-#   5. Set up passwordless sudoers rule for `tc` (network throttling)
-#   6. Create a global `powerlayer` CLI command symlink
-#   7. Optionally check GNOME AppIndicator extension status
-#
-# Run as your normal user (not root — the script will sudo only when needed):
-#   chmod +x install.sh
-#   ./install.sh
+# Works on Fedora/RHEL (dnf), Debian/Ubuntu/Mint (apt), Arch/Manjaro (pacman),
+# openSUSE (zypper), Void (xbps), Alpine (apk).  Without systemd (OpenRC, runit)
+# it installs everything except the services and tells you how to start Orbit.
 # ─────────────────────────────────────────────────────────────────────────────
-
 set -euo pipefail
 
-# ── Colours ───────────────────────────────────────────────────────────────────
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
-
 ok()   { echo -e "  ${GREEN}✓${RESET}  $*"; }
 warn() { echo -e "  ${YELLOW}⚠${RESET}  $*"; }
-err()  { echo -e "  ${RED}✗${RESET}  $*"; exit 1; }
+err()  { echo -e "  ${RED}✗${RESET}  $*" >&2; exit 1; }
 info() { echo -e "  ${CYAN}→${RESET}  $*"; }
 step() { echo -e "\n${BOLD}[$1]${RESET} $2"; }
 
-# ── Project root (this script lives in project root) ─────────────────────────
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$SCRIPT_DIR"
-PYTHON=""
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VENV="$PROJECT_ROOT/.venv"
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+AUTOSTART_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+BIN_DIR="$HOME/.local/bin"
+HELPER_DST="/usr/local/libexec/orbit/orbit-net-helper"
+SUDOERS_FILE="/etc/sudoers.d/orbit-net"
 
-echo ""
-echo -e "${BOLD}${CYAN}══════════════════════════════════════════════════════${RESET}"
-echo -e "${BOLD}${CYAN}  Orbit — Installer                                   ${RESET}"
-echo -e "${BOLD}${CYAN}══════════════════════════════════════════════════════${RESET}"
-echo ""
-echo -e "  Project: ${PROJECT_ROOT}"
-echo ""
-
-# ─────────────────────────────────────────────────────────────────────────────
-step "1" "Checking Python version..."
-# ─────────────────────────────────────────────────────────────────────────────
-
-for candidate in python3.13 python3.12 python3.11 python3.10 python3.9 python3; do
-    if command -v "$candidate" &>/dev/null; then
-        PY_VERSION=$("$candidate" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
-        MAJOR=$(echo "$PY_VERSION" | cut -d. -f1)
-        MINOR=$(echo "$PY_VERSION" | cut -d. -f2)
-        if [[ "$MAJOR" -ge 3 && "$MINOR" -ge 9 ]]; then
-            PYTHON=$(command -v "$candidate")
-            ok "Found $PYTHON (Python $PY_VERSION)"
-            break
-        fi
-    fi
+WITH_NETWORK=0; SYSTEM_DEPS=0; UNINSTALL=0
+for arg in "$@"; do
+    case "$arg" in
+        --with-network) WITH_NETWORK=1 ;;
+        --system-deps)  SYSTEM_DEPS=1 ;;
+        --uninstall)    UNINSTALL=1 ;;
+        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+        *) err "Unknown option: $arg" ;;
+    esac
 done
 
-[[ -z "$PYTHON" ]] && err "Python 3.9+ is required. Please install it and re-run this script."
-
-# ─────────────────────────────────────────────────────────────────────────────
-step "2" "Checking cgroups v2..."
-# ─────────────────────────────────────────────────────────────────────────────
-
-if [[ -f /sys/fs/cgroup/cgroup.controllers ]]; then
-    ok "cgroups v2 is active."
-else
-    warn "cgroups v2 not detected. CPU throttling will be unavailable."
-    warn "Enable it: sudo grubby --update-kernel=ALL --args='systemd.unified_cgroup_hierarchy=1'"
-    warn "Or add 'systemd.unified_cgroup_hierarchy=1' to your kernel boot parameters."
+if [[ $EUID -eq 0 ]]; then
+    err "Do not run install.sh as root/sudo. Orbit is installed per user (systemd --user units, ~/.local/bin).
+     Run it as your normal login user:   ./install.sh
+     It asks for your sudo password itself, once, only if system packages are missing.
+     (On a root-only system such as an old Kali live image, create a normal user first: adduser <name>.)"
 fi
 
-# ─────────────────────────────────────────────────────────────────────────────
-step "3" "Checking systemd..."
-# ─────────────────────────────────────────────────────────────────────────────
-
-if command -v systemctl &>/dev/null && systemctl --user status &>/dev/null 2>&1; then
-    ok "systemd (user session) is available."
-else
-    warn "systemd user session not detected. Service auto-start will be unavailable."
-    warn "You can still run PowerLayer manually: python ${PROJECT_ROOT}/tools/powerlayer_daemon.py"
+HAS_SYSTEMD=0
+if command -v systemctl &>/dev/null && systemctl --user show-environment &>/dev/null; then
+    HAS_SYSTEMD=1
 fi
 
-# ─────────────────────────────────────────────────────────────────────────────
-step "4" "Installing Python dependencies..."
-# ─────────────────────────────────────────────────────────────────────────────
-
-REQUIREMENTS="$PROJECT_ROOT/requirements.txt"
-if [[ -f "$REQUIREMENTS" ]]; then
-    "$PYTHON" -m pip install --quiet --user -r "$REQUIREMENTS"
-    ok "Dependencies installed from requirements.txt"
-else
-    warn "requirements.txt not found — skipping pip install."
-fi
-
-# ─────────────────────────────────────────────────────────────────────────────
-step "5" "Training model (if needed)..."
-# ─────────────────────────────────────────────────────────────────────────────
-
-MODEL_ARTIFACT="$PROJECT_ROOT/model/artifacts/base_model.joblib"
-if [[ -f "$MODEL_ARTIFACT" ]]; then
-    ok "Model already trained at $MODEL_ARTIFACT"
-else
-    info "Training ML model — this takes ~30 seconds..."
-    "$PYTHON" "$PROJECT_ROOT/scripts/train_base_model.py"
-    ok "Model trained and saved."
-fi
-
-# ─────────────────────────────────────────────────────────────────────────────
-step "6" "Setting up runtime data directory..."
-# ─────────────────────────────────────────────────────────────────────────────
-
-mkdir -p "$PROJECT_ROOT/data/runtime"
-ok "Runtime data directory: $PROJECT_ROOT/data/runtime"
-
-# ─────────────────────────────────────────────────────────────────────────────
-step "7" "Installing systemd user services..."
-# ─────────────────────────────────────────────────────────────────────────────
-
-SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
-mkdir -p "$SYSTEMD_USER_DIR"
-
-# Substitute actual paths into the service files
-for svc_template in orbit.service orbit-tray.service powerlayer.service powerlayer-tray.service; do
-    src="$PROJECT_ROOT/scripts/$svc_template"
-    dst="$SYSTEMD_USER_DIR/$svc_template"
-
-    sed \
-        -e "s|@@PYTHON@@|${PYTHON}|g" \
-        -e "s|@@PROJECT_ROOT@@|${PROJECT_ROOT}|g" \
-        "$src" > "$dst"
-
-    ok "Installed $svc_template → $dst"
+PKG_MANAGER=""
+for pm in dnf apt-get pacman zypper xbps-install apk; do
+    if command -v "$pm" &>/dev/null; then PKG_MANAGER="$pm"; break; fi
 done
 
-systemctl --user daemon-reload
-ok "systemd user daemon reloaded."
-
-systemctl --user enable powerlayer.service powerlayer-tray.service
-ok "Services enabled (will auto-start on next login)."
-
-# ─────────────────────────────────────────────────────────────────────────────
-step "8" "Starting services now..."
-# ─────────────────────────────────────────────────────────────────────────────
-
-systemctl --user start powerlayer.service
-ok "Orbit collector daemon is running."
-
-# Tray app needs a display — only start it if $DISPLAY is set
-if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]; then
-    systemctl --user start powerlayer-tray.service
-    ok "Orbit tray indicator is running."
-else
-    warn "No display detected ($DISPLAY/$WAYLAND_DISPLAY not set). Tray will start on next login."
-fi
-
-# ─────────────────────────────────────────────────────────────────────────────
-step "9" "Setting up passwordless tc for network throttling..."
-# ─────────────────────────────────────────────────────────────────────────────
-
-CURRENT_USER="$(whoami)"
-TC_PATH="$(command -v tc 2>/dev/null || echo '')"
-
-if [[ -z "$TC_PATH" ]]; then
-    warn "tc (iproute2) not found. Network throttling will be unavailable."
-    warn "Install it: sudo dnf install iproute  OR  sudo apt install iproute2"
-else
-    SUDOERS_FILE="/etc/sudoers.d/powerlayer"
-    SUDOERS_LINE="${CURRENT_USER} ALL=(root) NOPASSWD: ${TC_PATH} *"
-
-    if [[ -f "$SUDOERS_FILE" ]]; then
-        ok "Sudoers rule already exists at $SUDOERS_FILE"
-    else
-        info "Creating sudoers rule for tc (requires your password once)..."
-        echo "$SUDOERS_LINE" | sudo tee "$SUDOERS_FILE" > /dev/null
-        sudo chmod 0440 "$SUDOERS_FILE"
-        ok "Network throttling enabled (passwordless tc configured)."
+# ── Uninstall ────────────────────────────────────────────────────────────────
+if [[ $UNINSTALL -eq 1 ]]; then
+    step "1" "Removing Orbit services and commands"
+    if [[ $HAS_SYSTEMD -eq 1 ]]; then
+        for u in orbit-tray.service orbit.service powerlayer-tray.service powerlayer.service; do
+            systemctl --user disable --now "$u" &>/dev/null || true
+            rm -f "$UNIT_DIR/$u"
+        done
+        systemctl --user daemon-reload
     fi
+    "$VENV/bin/python" "$PROJECT_ROOT/tools/powerlayer_daemon.py" --cleanup \
+        --db "$PROJECT_ROOT/data/runtime/powerlayer.db" 2>/dev/null || true
+    rm -f "$AUTOSTART_DIR/orbit-tray.desktop" "$BIN_DIR/orbit"
+    rm -f "${XDG_DATA_HOME:-$HOME/.local/share}"/icons/hicolor/*/apps/orbit*.{png,svg}
+    if [[ -e "$HELPER_DST" || -e "$SUDOERS_FILE" || -e /etc/sudoers.d/powerlayer ]]; then
+        info "Removing network helper + sudoers rules (sudo)…"
+        sudo rm -f "$HELPER_DST" "$SUDOERS_FILE" /etc/sudoers.d/powerlayer
+    fi
+    ok "Orbit removed. Your data is still in $PROJECT_ROOT/data/runtime (delete it to erase history)."
+    exit 0
 fi
 
-# ─────────────────────────────────────────────────────────────────────────────
-step "10" "Creating global 'orbit' CLI command..."
-# ─────────────────────────────────────────────────────────────────────────────
-
-CLI_WRAPPER="/usr/local/bin/orbit"
-CLI_CONTENT="#!/bin/bash
-exec ${PYTHON} ${PROJECT_ROOT}/cli/__init__.py --db ${PROJECT_ROOT}/data/runtime/powerlayer.db \"\$@\"
-"
-
-info "Writing global command at $CLI_WRAPPER..."
-echo "$CLI_CONTENT" | sudo tee "$CLI_WRAPPER" > /dev/null
-echo "$CLI_CONTENT" | sudo tee "/usr/local/bin/powerlayer" > /dev/null
-sudo chmod +x "$CLI_WRAPPER" /usr/local/bin/powerlayer
-ok "Configured global command: orbit (and powerlayer)"
+echo -e "\n${BOLD}${CYAN}  Orbit — Installer${RESET}   (${PROJECT_ROOT})\n"
 
 # ─────────────────────────────────────────────────────────────────────────────
-step "11" "Checking desktop tray support..."
+step "1" "Packages, Python environment and model"
+# shellcheck source=scripts/bootstrap.sh
+source "$PROJECT_ROOT/scripts/bootstrap.sh"
+bs_args=(--force)
+[[ $SYSTEM_DEPS -eq 1 ]] && bs_args+=(--yes)
+orbit_bootstrap "${bs_args[@]}" || err "Setup failed — fix the problem above and re-run ./install.sh"
+PYTHON="$ORBIT_PYTHON"
+
 # ─────────────────────────────────────────────────────────────────────────────
+step "2" "System capabilities"
+if [[ -f /sys/fs/cgroup/cgroup.controllers ]]; then ok "cgroups v2"; else
+    warn "cgroups v2 not detected — CPU throttling unavailable (enable systemd.unified_cgroup_hierarchy=1)."; fi
+if [[ $HAS_SYSTEMD -eq 1 ]]; then ok "systemd user manager"; else
+    warn "No systemd user manager (OpenRC/runit/s6?). Services won't be installed;"
+    warn "throttling then needs root (raw cgroup backend)."; fi
+case "${XDG_SESSION_TYPE:-}:${XDG_CURRENT_DESKTOP:-}" in
+    *Hyprland*) command -v hyprctl &>/dev/null && ok "Foreground detection: hyprctl" ;;
+    *sway*)     command -v swaymsg &>/dev/null && ok "Foreground detection: swaymsg" ;;
+    *niri*)     ok "Foreground detection: niri msg" ;;
+    *KDE*)      command -v kdotool &>/dev/null && ok "Foreground detection: kdotool" \
+                  || warn "Install 'kdotool' for foreground detection on KDE Plasma (Orbit won't throttle without it)." ;;
+    *GNOME*|*ubuntu*) warn "GNOME: install the 'Window Calls' extension for foreground detection on Wayland" ;;
+    x11:*)      command -v xdotool &>/dev/null || command -v xprop &>/dev/null && ok "Foreground detection: xdotool/xprop" \
+                  || warn "Install 'xdotool' or 'xprop' (x11-utils) for foreground detection." ;;
+esac
 
-DESKTOP="${XDG_CURRENT_DESKTOP:-unknown}"
-info "Detected desktop: $DESKTOP"
+# ─────────────────────────────────────────────────────────────────────────────
+step "3" "CLI command"
+mkdir -p "$BIN_DIR"
+cat > "$BIN_DIR/orbit" <<EOF
+#!/bin/sh
+exec "$PYTHON" "$PROJECT_ROOT/cli/__init__.py" --db "$PROJECT_ROOT/data/runtime/powerlayer.db" "\$@"
+EOF
+chmod +x "$BIN_DIR/orbit"
+ok "Installed $BIN_DIR/orbit"
+case ":$PATH:" in *":$BIN_DIR:"*) ;; *) warn "$BIN_DIR is not on your PATH — add it to use 'orbit'." ;; esac
 
-if [[ "$DESKTOP" == *"GNOME"* ]]; then
-    # Check if AppIndicator extension is enabled
-    if command -v gnome-extensions &>/dev/null; then
-        if gnome-extensions list --enabled 2>/dev/null | grep -q "appindicatorsupport\|ubuntu-appindicators\|AppIndicator"; then
-            ok "GNOME AppIndicator extension is enabled. Tray icon will be visible."
-        else
-            warn "GNOME AppIndicator extension NOT detected."
-            warn "The tray icon may not appear in GNOME without it."
-            warn "Enable it: https://extensions.gnome.org/extension/615/appindicator-support/"
-            warn "Or install: sudo ${PKG_MANAGER} install gnome-shell-extension-appindicator"
+# ─────────────────────────────────────────────────────────────────────────────
+step "4" "Icons"
+ICON_DST="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+( cd "$PROJECT_ROOT/assets/icons/hicolor" && find . -path '*/apps/orbit*' -type f | while read -r f; do
+      install -D -m 0644 "$f" "$ICON_DST/$f"; done )
+command -v gtk-update-icon-cache &>/dev/null && [[ -f "$ICON_DST/icon-theme.cache" ]] \
+    && gtk-update-icon-cache -qtf "$ICON_DST" || true
+ok "Orbit icons installed to $ICON_DST"
+
+# ─────────────────────────────────────────────────────────────────────────────
+step "5" "Services"
+if [[ $HAS_SYSTEMD -eq 1 ]]; then
+    mkdir -p "$UNIT_DIR" "$AUTOSTART_DIR"
+    # Migrate the old PowerLayer unit names (they ran a second, competing daemon).
+    for old in powerlayer.service powerlayer-tray.service; do
+        if [[ -e "$UNIT_DIR/$old" ]]; then
+            systemctl --user disable --now "$old" &>/dev/null || true
+            rm -f "$UNIT_DIR/$old"; info "Removed legacy $old"
         fi
+    done
+    for u in orbit.service orbit-tray.service; do
+        sed -e "s|@@PYTHON@@|${PYTHON}|g" -e "s|@@PROJECT_ROOT@@|${PROJECT_ROOT}|g" \
+            "$PROJECT_ROOT/scripts/$u" > "$UNIT_DIR/$u"
+    done
+    cp "$PROJECT_ROOT/scripts/orbit-tray.desktop" "$AUTOSTART_DIR/orbit-tray.desktop"
+    systemctl --user daemon-reload
+    systemctl --user enable --now orbit.service
+    systemctl --user enable orbit-tray.service &>/dev/null || true
+    ok "orbit.service enabled and running"
+    if [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]]; then
+        systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE \
+            HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK NIRI_SOCKET XAUTHORITY 2>/dev/null || true
+        systemctl --user restart orbit-tray.service && ok "Tray started"
     fi
-elif [[ "$DESKTOP" == *"KDE"* || "$DESKTOP" == *"Plasma"* ]]; then
-    ok "KDE Plasma supports AppIndicator natively. Tray icon will appear."
-elif [[ "$DESKTOP" == *"XFCE"* ]]; then
-    ok "XFCE supports AppIndicator natively. Tray icon will appear."
+    case "${XDG_CURRENT_DESKTOP:-}" in
+        *Hyprland*|*sway*|*niri*|*river*|*wlroots*)
+            info "Your compositor may not run XDG autostart entries. To start the tray at login add:"
+            info "  Hyprland: exec-once = sh -c 'systemctl --user import-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE; systemctl --user start orbit-tray'"
+            info "  sway:     exec sh -c 'systemctl --user import-environment WAYLAND_DISPLAY SWAYSOCK; systemctl --user start orbit-tray'" ;;
+    esac
 else
-    info "Desktop '$DESKTOP' — tray icon should appear if your bar supports AppIndicator/StatusNotifierItem."
+    info "Start manually:  $PYTHON $PROJECT_ROOT/tools/powerlayer_daemon.py"
 fi
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Final Summary
-# ─────────────────────────────────────────────────────────────────────────────
+step "6" "Network limiting (optional)"
+if [[ -e /etc/sudoers.d/powerlayer || $WITH_NETWORK -eq 1 ]]; then
+    info "The next step changes files under /etc and /usr/local — administrator rights are needed."
+    bs_get_privileges || err "Cannot get administrator rights (sudo). Re-run without --with-network, or ask an admin."
+fi
+if [[ -e /etc/sudoers.d/powerlayer ]]; then
+    info "Removing the old wildcard 'NOPASSWD: tc *' sudoers rule (security fix)…"
+    sudo rm -f /etc/sudoers.d/powerlayer && ok "Removed /etc/sudoers.d/powerlayer"
+fi
+if [[ $WITH_NETWORK -eq 1 ]]; then
+    if ! command -v tc &>/dev/null || ! command -v nft &>/dev/null; then
+        bs_detect_distro
+        case "$BS_FAMILY" in
+            debian|fedora|suse|void|alpine) net_pkgs="iproute2 nftables" ;;
+            arch) net_pkgs="iproute2 nftables" ;;
+            *) net_pkgs="" ;;
+        esac
+        [[ "$BS_FAMILY" == fedora ]] && net_pkgs="iproute-tc nftables"
+        [[ -n "$net_pkgs" ]] && sudo $(bs_install_cmd $net_pkgs) || true
+        command -v tc &>/dev/null && command -v nft &>/dev/null \
+            || err "Network limiting needs 'tc' (iproute2) and 'nft' (nftables)."
+    fi
+    sudo install -D -o root -g root -m 0755 "$PROJECT_ROOT/scripts/orbit-net-helper" "$HELPER_DST"
+    tmp="$(mktemp)"
+    echo "$(id -un) ALL=(root) NOPASSWD: $HELPER_DST" > "$tmp"
+    sudo visudo -cf "$tmp" >/dev/null || { rm -f "$tmp"; err "sudoers validation failed"; }
+    sudo install -o root -g root -m 0440 "$tmp" "$SUDOERS_FILE"; rm -f "$tmp"
+    ok "Helper installed ($HELPER_DST); sudo allowed for that file only."
+    info "Enable it in config.yaml:  enforcer: { network: { enabled: true } }"
+else
+    info "Skipped (re-run with --with-network to enable per-app bandwidth limiting)."
+fi
 
-echo ""
-echo -e "${BOLD}${GREEN}══════════════════════════════════════════════════════${RESET}"
-echo -e "${BOLD}${GREEN}  Orbit installed successfully!                       ${RESET}"
-echo -e "${BOLD}${GREEN}══════════════════════════════════════════════════════${RESET}"
-echo ""
-echo -e "  ${BOLD}CLI Commands:${RESET}"
-echo -e "    orbit status          # Live dashboard"
-echo -e "    orbit report          # Battery savings report"
-echo -e "    orbit explain <app>   # Why was this app throttled?"
-echo -e "    orbit override spotify --always-allow"
-echo ""
-echo -e "  ${BOLD}Service Management:${RESET}"
-echo -e "    systemctl --user status powerlayer"
-echo -e "    systemctl --user stop powerlayer"
-echo -e "    systemctl --user restart powerlayer"
-echo -e "    journalctl --user -u powerlayer -f   # Live logs"
-echo ""
-echo -e "  ${BOLD}Uninstall:${RESET}"
-echo -e "    systemctl --user disable --now powerlayer powerlayer-tray"
-echo -e "    rm ~/.config/systemd/user/powerlayer*.service"
-echo -e "    sudo rm -f /etc/sudoers.d/powerlayer /usr/local/bin/powerlayer"
-echo ""
+echo -e "\n${BOLD}${GREEN}  Orbit installed.${RESET}"
+echo "    orbit status | orbit report | orbit explain <app> | orbit mode [shadow|live|pause|resume]"
+echo "    journalctl --user -u orbit -f      ./install.sh --uninstall"

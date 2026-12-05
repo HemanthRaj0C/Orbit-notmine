@@ -57,29 +57,21 @@ def load_datasets(data_dir: Path) -> pd.DataFrame:
 
 def add_synthetic_trend(df: pd.DataFrame, seed: int = 42) -> pd.DataFrame:
     """
-    Synthesise cpu_trend_last_3_cycles for static CSV rows.
+    Synthesise cpu_trend_last_3_cycles for static CSV rows WITHOUT looking at
+    the label.
 
-    For active_needed rows:  trend is slightly positive  (0.05 – 0.30)
-    For idle_likely rows:    trend is near zero           (-0.10 – 0.10)
-    For background_unused:   trend is slightly negative  (-0.25 – -0.05)
-
-    This gives the model signal for the temporal feature without requiring
-    the training data to be a live time series.
+    The previous version drew the trend from a different range per label,
+    which leaked the answer into a feature (inflating test accuracy while
+    teaching the model nothing that exists at inference time).  Here each row
+    gets a plausible 3-sample history of relative CPU around its own
+    cpu_pct_relative (multiplicative noise), and the trend is the mean
+    successive difference — exactly how the daemon computes it live.
     """
     rng = np.random.default_rng(seed)
-    n   = len(df)
-    trend = np.zeros(n, dtype=float)
-
-    for i, label in enumerate(df["label"].values):
-        if label == "active_needed":
-            trend[i] = rng.uniform(0.05, 0.30)
-        elif label == "idle_likely":
-            trend[i] = rng.uniform(-0.10, 0.10)
-        else:  # background_unused
-            trend[i] = rng.uniform(-0.25, -0.05)
-
-    # Add ±5% noise so the tree boundaries aren't perfectly clean
-    trend += rng.normal(0, 0.03, n)
+    rel = pd.to_numeric(df["cpu_pct_relative"], errors="coerce").fillna(1.0).to_numpy()
+    hist = rel[:, None] * (1.0 + rng.normal(0.0, 0.15, size=(len(df), 3)))
+    hist[:, -1] = rel                       # the newest sample is the current value
+    trend = np.diff(hist, axis=1).mean(axis=1)
     df = df.copy()
     df["cpu_trend_last_3_cycles"] = trend
     return df

@@ -32,7 +32,6 @@ sys.path.insert(0, str(_ROOT))
 from enforcer.cgroup   import CgroupEnforcer, _pid_exists, _is_systemd, build_systemd_unit_snippet
 from enforcer.network  import NetworkEnforcer, _detect_default_iface
 from enforcer          import Enforcer
-from policy.engine     import Decision
 
 
 # ── Test runner ───────────────────────────────────────────────────────────────
@@ -66,14 +65,6 @@ def _make_config(shadow: bool = True, weight: int = 50, rate: str = "500kbit") -
             "network_interface": "auto",
         },
     }
-
-
-def _make_decision(pid: int = 999, app: str = "test_app") -> Decision:
-    return Decision(
-        app_name=app, pid=pid,
-        label="idle_likely", confidence=0.95,
-        action="throttle", reason="test",
-    )
 
 
 # ── CgroupEnforcer tests ──────────────────────────────────────────────────────
@@ -198,162 +189,220 @@ def _():
 
 # ── NetworkEnforcer tests ─────────────────────────────────────────────────────
 
-print("\n── NetworkEnforcer ──────────────────────────────────")
-
-
-@test("network: shadow mode — tc commands are NOT executed")
+@test("cgroup: 'cpuset' in subtree_control does not hide a missing 'cpu' (token check)")
 def _():
-    cfg = _make_config(shadow=True)
-    enf = NetworkEnforcer(cfg)
-    enf._shadow = True
-    enf._iface = "eth0"
-    enf._ready = True
+    from enforcer.cgroup import ensure_cgroup
+    with tempfile.TemporaryDirectory() as d:
+        parent = Path(d)
+        (parent / "cgroup.subtree_control").write_text("cpuset io\n")
+        ensure_cgroup(parent / "orbit")
+        assert (parent / "cgroup.subtree_control").read_text() == "+cpu\n"
 
+
+@test("cgroup: release moves the PID back to its ORIGINAL cgroup, not the daemon's")
+def _():
+    import os as _os
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        ours, origin = root / "orbit", root / "app-x.scope"
+        for c in (ours, origin):
+            c.mkdir()
+            (c / "cgroup.procs").write_text("")
+        enf = CgroupEnforcer({"enforcer": {"cgroup_root": str(ours)}})
+        enf._ready = True
+        pid = _os.getpid()
+        with patch("enforcer.cgroup._find_user_cgroup", return_value=origin):
+            assert enf.throttle(pid, "x")
+        assert (ours / "cgroup.procs").read_text() == str(pid)
+        assert enf.release(pid, "x") is True
+        assert (origin / "cgroup.procs").read_text() == str(pid)
+        assert pid not in enf.throttled_pids
+
+
+@test("cgroup: a failed release keeps tracking the PID (no silent leak)")
+def _():
+    import os as _os
+    with tempfile.TemporaryDirectory() as d:
+        ours = Path(d) / "orbit"
+        ours.mkdir()
+        (ours / "cgroup.procs").write_text("")
+        enf = CgroupEnforcer({"enforcer": {"cgroup_root": str(ours)}})
+        enf._ready = True
+        pid = _os.getpid()
+        with patch("enforcer.cgroup._find_user_cgroup", return_value=Path(d) / "gone"):
+            enf.throttle(pid, "x")
+        enf._user_cgroup = Path(d) / "also-missing"
+        assert enf.release(pid, "x") is False
+        assert pid in enf.throttled_pids
+
+
+print("\n── NetworkEnforcer (opt-in, helper-based) ───────────")
+
+
+@test("network: disabled by default → setup is a no-op, never runs a command")
+def _():
+    enf = NetworkEnforcer(_make_config())
     with patch("subprocess.run") as mock_run:
-        cmd = enf._run("tc qdisc del dev eth0 root")
+        assert enf.setup() is False
         mock_run.assert_not_called()
-    assert cmd is True   # shadow returns True
+    assert enf.status()["enabled"] is False
 
 
-@test("network: non-shadow mode — subprocess.run IS called")
+@test("network: enabled but helper missing → not ready, clear reason")
 def _():
-    cfg = _make_config(shadow=False)
-    enf = NetworkEnforcer(cfg)
-    enf._shadow = False
-    enf._iface = "lo"
-    enf._ready = True
-
-    mock_result = MagicMock()
-    mock_result.returncode = 0
-    with patch("subprocess.run", return_value=mock_result) as mock_run:
-        cmd = enf._run("tc qdisc del dev lo root")
-        mock_run.assert_called_once()
+    cfg = _make_config()
+    cfg["enforcer"]["network"] = {"enabled": True, "rate": "300kbit"}
+    enf = NetworkEnforcer(cfg, helper=Path("/nonexistent/orbit-net-helper"))
+    assert enf.setup() is False
+    assert "helper not installed" in enf.status()["reason"]
 
 
-@test("network: setup fails gracefully when tc not available")
+@test("network: per-app marks go through 'sudo -n <helper>' only (no raw tc, no TBF)")
 def _():
-    with patch("enforcer.network._tc_available", return_value=False):
-        enf = NetworkEnforcer(_make_config())
-        ready = enf.setup()
-        assert ready is False
-        assert enf.is_ready is False
-
-
-@test("network: _throttle_tbf builds correct tc command")
-def _():
-    cfg = _make_config(shadow=True, rate="200kbit")
-    enf = NetworkEnforcer(cfg)
-    enf._shadow = True
-    enf._iface = "wlan0"
-    enf._ready = True
-    enf._rate = "200kbit"
-
-    cmd = enf._throttle_tbf("dropbox")
-    assert cmd is not None
-    assert "200kbit" in cmd
-    assert "wlan0" in cmd
+    cfg = _make_config()
+    cfg["enforcer"]["network"] = {"enabled": True, "rate": "300kbit"}
+    with tempfile.NamedTemporaryFile() as helper:
+        enf = NetworkEnforcer(cfg, helper=Path(helper.name))
+        ok = MagicMock(returncode=0, stdout="", stderr="")
+        with patch("enforcer.network.os.geteuid", return_value=1000), \
+             patch("subprocess.run", return_value=ok) as run:
+            assert enf.setup(iface="wlan0") is True
+            cmd = enf.throttle_app("unit:app-x.scope", ["/user.slice/app-x.scope"])
+            assert cmd and "300kbit" in cmd
+            assert enf.release_app("unit:app-x.scope") is True
+            calls = [c.args[0] for c in run.call_args_list]
+        assert all(c[:2] == ["sudo", "-n"] and c[2] == helper.name for c in calls), calls
+        verbs = [c[3] for c in calls]
+        assert verbs == ["setup", "add", "del"], verbs
+        assert not any("tbf" in " ".join(c) for c in calls)
 
 
 @test("network: status dict has expected keys")
 def _():
-    enf = NetworkEnforcer(_make_config())
-    s = enf.status()
-    for key in ("ready", "interface", "rate", "net_cls", "throttled_pids", "shadow_mode"):
-        assert key in s, f"Missing key: {key}"
+    st = NetworkEnforcer(_make_config()).status()
+    for k in ("enabled", "ready", "reason", "interface", "rate", "throttled_apps"):
+        assert k in st, f"Missing key: {k}"
 
 
 @test("_detect_default_iface: reads /proc/net/route without crashing")
 def _():
-    # Just verify it runs and returns str or None — don't assert a specific iface
     result = _detect_default_iface()
     assert result is None or isinstance(result, str)
 
 
-# ── Enforcer facade tests ─────────────────────────────────────────────────────
+# ── Enforcer facade (systemd user-unit backend, crash-safe) ───────────────────
 
-print("\n── Enforcer Facade ──────────────────────────────────")
+print("\n── Enforcer facade ──────────────────────────────────")
+
+from enforcer import Target, cleanup_database   # noqa: E402
+from storage.db import get_connection           # noqa: E402
 
 
-@test("enforcer: setup returns cpu_ready and net_ready keys")
+class FakeSystemctl:
+    """Records `systemctl --user` calls and keeps per-unit properties."""
+    def __init__(self):
+        self.props: dict[str, dict[str, str]] = {}
+        self.calls: list[list[str]] = []
+
+    def __call__(self, cmd, **kw):
+        self.calls.append(cmd)
+        args = cmd[2:]
+        out = ""
+        if args[:1] == ["show"] and "--property=Version" in args:
+            out = "257\n"
+        elif args[:1] == ["show"]:
+            unit = args[1]
+            p = self.props.get(unit, {})
+            out = "".join(f"{k}={p.get(k) or '[not set]'}\n" for k in ("CPUWeight", "IOWeight"))
+        elif args[:2] == ["set-property", "--runtime"]:
+            unit = args[2]
+            for a in args[3:]:
+                k, v = a.split("=", 1)
+                self.props.setdefault(unit, {})[k] = v
+        elif args[:1] == ["is-active"]:
+            out = "active\n"
+        return MagicMock(returncode=0, stdout=out, stderr="")
+
+
+def _facade(tmpdir):
+    db = Path(tmpdir) / "t.db"
+    conn = get_connection(db)
+    enf = Enforcer({"enforcer": {"cpu_throttle_weight": 20, "io_throttle_weight": 30}}, conn)
+    return enf, conn, db
+
+
+@test("facade: throttles the app's systemd unit and persists the undo BEFORE applying")
 def _():
-    enf = Enforcer(_make_config(shadow=True))
-    with patch.object(enf._cpu, "setup", return_value=True), \
-         patch.object(enf._net, "setup", return_value=False):
-        result = enf.setup()
-    assert "cpu_ready" in result
-    assert "net_ready" in result
-    assert result["cpu_ready"] is True
-    assert result["net_ready"] is False
+    fake = FakeSystemctl()
+    with tempfile.TemporaryDirectory() as d, patch("enforcer.systemd_scope.shutil.which", return_value="/usr/bin/systemctl"), \
+            patch("subprocess.run", side_effect=fake), patch("enforcer.os.geteuid", return_value=1000):
+        enf, conn, _ = _facade(d)
+        enf.setup()
+        t = Target(key="unit:app-zen.scope", name="zen", units=["app-zen.scope"], pids=[1])
+        cmd = enf.throttle(t)
+        assert cmd and "CPUWeight=20" in cmd and "IOWeight=30" in cmd, cmd
+        assert fake.props["app-zen.scope"] == {"CPUWeight": "20", "IOWeight": "30"}
+        rows = conn.execute("SELECT target, kind FROM active_restrictions").fetchall()
+        assert rows == [("unit:app-zen.scope", "systemd")], rows
+        assert enf.release("unit:app-zen.scope") is True
+        assert fake.props["app-zen.scope"] == {"CPUWeight": "", "IOWeight": ""}
+        assert conn.execute("SELECT COUNT(*) FROM active_restrictions").fetchone()[0] == 0
 
 
-@test("enforcer: shadow enforce returns shadow string, never calls sub-enforcers")
+@test("facade: restores the PREVIOUS value, not the default")
 def _():
-    cfg = _make_config(shadow=True)
-    enf = Enforcer(cfg)
-    enf._ready = True
-    d = _make_decision()
-
-    with patch.object(enf._cpu, "throttle") as cpu_mock, \
-         patch.object(enf._net, "throttle") as net_mock:
-        result = enf.enforce(d)
-        cpu_mock.assert_not_called()
-        net_mock.assert_not_called()
-    assert result is not None and "shadow" in result
+    fake = FakeSystemctl()
+    fake.props["app-x.scope"] = {"CPUWeight": "250", "IOWeight": ""}
+    with tempfile.TemporaryDirectory() as d, patch("enforcer.systemd_scope.shutil.which", return_value="/usr/bin/systemctl"), \
+            patch("subprocess.run", side_effect=fake), patch("enforcer.os.geteuid", return_value=1000):
+        enf, conn, _ = _facade(d)
+        enf.setup()
+        enf.throttle(Target(key="k", name="x", units=["app-x.scope"]))
+        enf.release("k")
+        assert fake.props["app-x.scope"]["CPUWeight"] == "250"
 
 
-@test("enforcer: non-shadow enforce calls both sub-enforcers")
+@test("facade: crash recovery — a new instance / --cleanup undoes leftover restrictions")
 def _():
-    cfg = _make_config(shadow=False)
-    enf = Enforcer(cfg)
-    enf._shadow = False
-    enf._ready = True
-    d = _make_decision(pid=12345)
-
-    with patch.object(enf._cpu, "throttle", return_value="cpu_cmd") as cpu_mock, \
-         patch.object(enf._net, "throttle", return_value="net_cmd") as net_mock:
-        result = enf.enforce(d)
-        cpu_mock.assert_called_once_with(12345, "test_app")
-        net_mock.assert_called_once_with(12345, "test_app")
-    assert "cpu_cmd" in result
-    assert "net_cmd" in result
+    fake = FakeSystemctl()
+    with tempfile.TemporaryDirectory() as d, patch("enforcer.systemd_scope.shutil.which", return_value="/usr/bin/systemctl"), \
+            patch("subprocess.run", side_effect=fake), patch("enforcer.os.geteuid", return_value=1000):
+        enf, conn, db = _facade(d)
+        enf.setup()
+        enf.throttle(Target(key="k", name="x", units=["app-x.scope"]))
+        conn.close()                                   # "crash": no teardown
+        assert fake.props["app-x.scope"]["CPUWeight"] == "20"
+        assert cleanup_database(db) == 1
+        assert fake.props["app-x.scope"]["CPUWeight"] == ""
 
 
-@test("enforcer: release calls both sub-enforcers")
+@test("facade: app without its own unit is reported as not throttleable (no failing writes)")
 def _():
-    cfg = _make_config(shadow=False)
-    enf = Enforcer(cfg)
-    enf._shadow = False
-    enf._ready = True
+    fake = FakeSystemctl()
+    with tempfile.TemporaryDirectory() as d, patch("enforcer.systemd_scope.shutil.which", return_value="/usr/bin/systemctl"), \
+            patch("subprocess.run", side_effect=fake), patch("enforcer.os.geteuid", return_value=1000):
+        enf, conn, _ = _facade(d)
+        enf.setup()
+        t = Target(key="proc:42", name="waybar", units=[], pids=[42])
+        assert enf.can_throttle(t) is not None
+        assert enf.throttle(t) is None
+        assert not [c for c in fake.calls if "set-property" in c]
 
-    with patch.object(enf._cpu, "release") as cpu_r, \
-         patch.object(enf._net, "release") as net_r:
-        enf.release(1234, "myapp")
-        cpu_r.assert_called_once_with(1234, "myapp")
-        net_r.assert_called_once_with(1234, "myapp")
 
-
-@test("enforcer: status dict has cpu and network keys")
+@test("facade: release_all releases everything; status has capabilities")
 def _():
-    enf = Enforcer(_make_config())
-    s = enf.status()
-    assert "cpu" in s
-    assert "network" in s
-    assert "shadow_mode" in s
-
-
-@test("enforcer: sub-enforcer failure doesn't crash enforce()")
-def _():
-    cfg = _make_config(shadow=False)
-    enf = Enforcer(cfg)
-    enf._shadow = False
-    enf._ready = True
-    d = _make_decision()
-
-    # Both enforcers return None (e.g. no write access)
-    with patch.object(enf._cpu, "throttle", return_value=None), \
-         patch.object(enf._net, "throttle", return_value=None):
-        result = enf.enforce(d)   # must not raise
-    assert result is None
+    fake = FakeSystemctl()
+    with tempfile.TemporaryDirectory() as d, patch("enforcer.systemd_scope.shutil.which", return_value="/usr/bin/systemctl"), \
+            patch("subprocess.run", side_effect=fake), patch("enforcer.os.geteuid", return_value=1000):
+        enf, conn, _ = _facade(d)
+        enf.setup()
+        for i in range(3):
+            enf.throttle(Target(key=f"k{i}", name=f"a{i}", units=[f"app-{i}.scope"]))
+        assert len(enf.throttled_keys()) == 3
+        assert enf.release_all() == 3
+        assert enf.throttled_keys() == []
+        st = enf.status()
+        assert st["capabilities"]["cpu"] == "systemd-user-units"
 
 
 # ── Summary ───────────────────────────────────────────────────────────────────

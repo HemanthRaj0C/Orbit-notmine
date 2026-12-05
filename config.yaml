@@ -1,11 +1,13 @@
-# PowerLayer — Global Configuration
-# Works on any Linux distro with cgroups v2 enabled.
-# Paths that say "auto" are detected at runtime from sysfs.
+# Orbit — Global Configuration
+# Works on any Linux distro with cgroups v2. Orbit only READS this file
+# (validated on load; problems are logged, defaults fill anything missing).
+# Runtime toggles (shadow / live / pause) live in data/runtime/state.json and
+# are changed with the tray or `orbit mode …` — this file is never rewritten.
 
 # ── Storage ──────────────────────────────────────────────────
 storage:
   db_path: "data/runtime/sandbox.db"      # relative to project root
-  flush_interval_seconds: 30         # BatchedWriter flush cadence
+  flush_interval_seconds: 30         # BatchedWriter flush cadence (collector/monitor.py)
   flush_batch_size: 100              # flush when buffer hits this
   raw_retention_hours: 48            # raw events older than this are aggregated + deleted
   hourly_retention_days: 30          # hourly aggregate buckets older than this are deleted
@@ -13,17 +15,20 @@ storage:
 
 # ── Collector ────────────────────────────────────────────────
 collector:
-  poll_interval_idle: 45             # seconds between snapshots when system is idle
-  poll_interval_active: 7            # seconds between snapshots when activity detected
-  battery_path: "auto"              # "auto" = scan /sys/class/power_supply/BAT*/
-  network_interface: "auto"          # "auto" = first non-loopback from /sys/class/net/
-  watch_dirs:                        # inotify-watched dirs for sync-event triggers
+  poll_interval_idle: 45             # seconds between cycles when the user is idle
+  poll_interval_active: 7            # seconds between cycles when the user is active
+  battery_path: "auto"              # "auto" = every /sys/class/power_supply/* with type=Battery
+  network_interface: "auto"          # "auto" = interface of the default route
+  watch_dirs:                        # inotify-watched dirs for sync-event triggers (monitor.py)
     - "~/Dropbox"
     - "~/.config"
-  xprintidle_available: "auto"       # "auto" = detect at startup; fallback to proc-based
+  foreground_provider: "auto"        # auto | hyprland | sway | niri | kde | gnome | x11 | none
+  idle_provider: "auto"              # auto | mutter | screensaver | xprintidle | interrupts | none
 
 # ── Policy Engine ────────────────────────────────────────────
 policy:
+  # ADDED to the built-in desktop whitelist (compositors, bars, audio, portals,
+  # systemd*, …; see core/config.py). Case-insensitive; "name*" = prefix match.
   whitelist:
     - systemd
     - sshd
@@ -36,17 +41,32 @@ policy:
   confidence_threshold: 0.90                  # minimum confidence when personalization data exists
   fresh_start_confidence_threshold: 0.97      # stricter before enough user data is collected
   min_observations_for_personalization: 20    # how many observations before switching to relaxed threshold
+  active_hours: [9, 18]              # your usual working hours, [start, end) — 18 means until 17:59
+  require_foreground_detection: true # never throttle when the focused app can't be detected
+  protect_audio: true                # never throttle apps that are playing sound
+  protect_fullscreen: true           # never throttle the fullscreen app (games, video, slides)
+  throttle_votes: 3                  # consecutive "throttle" decisions before acting (hysteresis)
+  release_votes: 2                   # consecutive "allow" decisions before releasing
+  resume_grace_seconds: 120          # no new throttles right after suspend/resume
 
-# ── Shadow Mode (MUST stay true until you trust the pipeline) ─
-shadow_mode: false    # when true, enforce() is NEVER called — decisions are only logged
+# ── Mode ─────────────────────────────────────────────────────
+# Default mode when no runtime toggle is set. Recommended: true until you've
+# checked `orbit report` for a few days of real decisions.
+shadow_mode: false    # when true, nothing is enforced — decisions are only logged
+notifications: true   # desktop notification when an app is throttled / released
 
 # ── Enforcer ─────────────────────────────────────────────────
 enforcer:
-  cgroup_root: "/sys/fs/cgroup/powerlayer"
-  cpu_throttle_weight: 50            # cpu.weight value when throttling (default=100)
-  network_throttle_rate: "500kbit"   # tc rate limit for throttled apps
+  cgroup_root: "auto"                # only used by the root/non-systemd fallback backend
+  cpu_throttle_weight: 50            # systemd CPUWeight / cpu.weight when throttled (default 100)
+  io_throttle_weight: 20             # systemd IOWeight when throttled (default 100)
+  network:
+    enabled: false                   # per-app bandwidth limit; needs ./install.sh --with-network
+    rate: "500kbit"
 
 # ── Logging ──────────────────────────────────────────────────
 logging:
   level: "INFO"                      # DEBUG | INFO | WARNING | ERROR
-  log_file: "data/runtime/powerlayer.log"
+  log_file: "data/runtime/powerlayer.log"   # rotated (max_bytes × backup_count)
+  max_bytes: 2000000
+  backup_count: 3

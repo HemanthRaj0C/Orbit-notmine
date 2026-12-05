@@ -11,8 +11,16 @@ How it works:
        → The kernel's CFS scheduler gives the process proportionally less CPU time
 
   When a process is un-throttled (allowed again):
-    1. Move its PID back to the root/user cgroup
-    2. Optionally reset cpu.weight to 100
+    1. Move its PID back to the cgroup it came FROM (recorded at throttle time)
+    2. Reset cpu.weight to 100 when nothing is throttled any more
+
+  PIDs are tracked together with their start time (/proc/<pid>/stat field 22)
+  so a recycled PID is never moved by mistake.
+
+  This backend is the FALLBACK. On systemd desktops Orbit prefers
+  enforcer/systemd_scope.py (set-property on the app's own unit), which needs
+  no cgroup moves at all.  This one is for root/non-systemd setups
+  (OpenRC, runit, s6) where Orbit owns a cgroup subtree.
 
 Init system detection:
   - systemd: /run/systemd/system exists → use the Delegate=yes path
@@ -61,13 +69,10 @@ def _is_systemd() -> bool:
     return Path("/run/systemd/system").exists()
 
 
-def _find_user_cgroup() -> Path | None:
-    """
-    Locate the user's own systemd cgroup slice so we can re-parent PIDs
-    back there when releasing them.  Reads /proc/self/cgroup.
-    """
+def _find_user_cgroup(pid: int | str = "self") -> Path | None:
+    """Return the cgroup v2 directory of a process (default: ourselves)."""
     try:
-        text = Path("/proc/self/cgroup").read_text()
+        text = Path(f"/proc/{pid}/cgroup").read_text()
         for line in text.splitlines():
             # cgroup v2 has a single line: "0::/user.slice/..."
             if line.startswith("0::"):
@@ -75,6 +80,16 @@ def _find_user_cgroup() -> Path | None:
     except Exception:
         pass
     return None
+
+
+def pid_starttime(pid: int) -> int | None:
+    """Process start time in clock ticks since boot (unique per PID lifetime)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        # comm may contain spaces/parens: split after the last ')'
+        return int(stat.rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 # ── Cgroup setup ──────────────────────────────────────────────────────────────
@@ -92,7 +107,8 @@ def ensure_cgroup(cgroup_path: Path | None = None) -> Path | None:
         # Enable cpu controller if not already enabled
         subtree = target.parent / "cgroup.subtree_control"
         if subtree.exists():
-            current = subtree.read_text().strip()
+            # Tokenise: a substring test would match "cpuset" and skip +cpu.
+            current = subtree.read_text().split()
             if "cpu" not in current:
                 subtree.write_text("+cpu\n")
 
@@ -139,6 +155,7 @@ class CgroupEnforcer:
         self._cpu_weight:  int       = int(cfg.get("cpu_throttle_weight", _THROTTLED_CPU_WEIGHT))
         self._ready:       bool      = False
         self._throttled:   set[int]  = set()      # PIDs currently throttled
+        self._origin:      dict[int, tuple[int | None, Path | None]] = {}  # pid → (starttime, original cgroup)
         self._user_cgroup: Path | None = None
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -187,8 +204,12 @@ class CgroupEnforcer:
 
         cmd = f"cgroup.procs ← {pid}  cpu.weight ← {self._cpu_weight}"
         try:
+            origin = _find_user_cgroup(pid)
+            start = pid_starttime(pid)
             # 1. Move PID into our cgroup
             (self._cgroup_path / "cgroup.procs").write_text(str(pid))
+            if pid not in self._origin:
+                self._origin[pid] = (start, origin)
             # 2. Lower CPU weight
             self._write_cpu_weight(self._cpu_weight)
             self._throttled.add(pid)
@@ -212,26 +233,39 @@ class CgroupEnforcer:
         if not self._ready or pid not in self._throttled:
             return False
 
-        if not _pid_exists(pid):
-            self._throttled.discard(pid)
+        start, origin = self._origin.get(pid, (None, None))
+        if not _pid_exists(pid) or (start is not None and pid_starttime(pid) != start):
+            # Process exited (or the PID was recycled): nothing to move back.
+            self._forget(pid)
             return False
 
         try:
-            # Move back to user's own cgroup (or root cgroup as fallback)
-            dest = self._user_cgroup or (_CGROUP_ROOT / "cgroup.procs")
-            if dest.is_dir():
-                dest = dest / "cgroup.procs"
-            dest.write_text(str(pid))
-            self._throttled.discard(pid)
-            # Restore cpu.weight to default if no more throttled PIDs
-            if not self._throttled:
-                self._write_cpu_weight(_DEFAULT_CPU_WEIGHT)
-            logger.info("Released PID %d (%s)", pid, app_name)
+            # Move back to the cgroup the process came from; fall back to our
+            # own cgroup only when the original one no longer exists.
+            dest = origin if origin and origin.is_dir() else (self._user_cgroup or _CGROUP_ROOT)
+            (dest / "cgroup.procs").write_text(str(pid))
+            self._forget(pid)
+            logger.info("Released PID %d (%s) → %s", pid, app_name, dest)
             return True
         except Exception as exc:
-            logger.warning("Release PID %d failed: %s", pid, exc)
-            self._throttled.discard(pid)
+            # Keep tracking it: the PID is still throttled, teardown will retry.
+            logger.warning("Release PID %d failed (still throttled): %s", pid, exc)
             return False
+
+    def _forget(self, pid: int) -> None:
+        self._throttled.discard(pid)
+        self._origin.pop(pid, None)
+        if not self._throttled:
+            self._write_cpu_weight(_DEFAULT_CPU_WEIGHT)
+
+    def origin_of(self, pid: int) -> tuple[int | None, str | None]:
+        start, origin = self._origin.get(pid, (None, None))
+        return start, (str(origin) if origin else None)
+
+    def adopt(self, pid: int, start: int | None, origin: str | None) -> None:
+        """Re-register a PID throttled by a previous daemon run (crash recovery)."""
+        self._throttled.add(pid)
+        self._origin[pid] = (start, Path(origin) if origin else None)
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 

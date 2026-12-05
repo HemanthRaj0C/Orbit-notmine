@@ -1,105 +1,160 @@
 # Orbit — How to Run Everything
 
-All commands are executed from the repository root folder:
+Orbit is an adaptive Linux battery manager. It watches which apps you actually
+use, predicts which background apps are safe to slow down, and lowers their
+CPU/disk priority — then restores them the moment you come back to them.
+
+All commands run from the repository root:
 ```bash
 cd /home/hemanth/Ccp_CSBS/powerlayer
 ```
 
----
+## Command reference
 
-## Command Reference
-
-Orbit provides a unified wrapper script (`./run_local.sh`) to run, test, and benchmark the system without modifying your system settings.
-
-| Command | Action | Database Used |
+| Command | Action | Database |
 | :--- | :--- | :--- |
-| **`./run_local.sh test`** | Run the complete 111 unit test suite | In-Memory / Temporary |
-| **`./run_local.sh e2e`** | Run quick 6-step model/pipeline test | `sandbox.db` (auto-seeds if missing) |
-| **`./run_local.sh start`** | Start background daemon & tray (real system data) | `sandbox.db` (real-time data) |
-| **`./run_local.sh start --demo`** | Launch simulated TUI dashboard (mentor demo) | `demo.db` (auto-seeds simulated events) |
-| **`./run_local.sh stop`** | Stop background daemon & tray services | N/A |
-| **`./run_local.sh restart`** | Restart background daemon & tray services | N/A |
-| **`./run_local.sh benchmark`** | Run A/B battery savings benchmark (10m per phase) | `sandbox.db` (local) or `powerlayer.db` (prod) |
-| **`./install.sh`** | Run cross-distro production systemd installer | `powerlayer.db` (system-wide) |
+| `./run_local.sh setup` | Check/install everything Orbit needs (asks before sudo) | — |
+| `./run_local.sh test` | Run all unit/integration test suites | temporary |
+| `./run_local.sh e2e` | Quick 6-step model/pipeline check | `sandbox.db` |
+| `./run_local.sh start` | Start daemon + tray on real data (no install needed) | `sandbox.db` |
+| `./run_local.sh start --demo` | Simulated TUI dashboard (mentor demo) | `demo.db` |
+| `./run_local.sh stop` / `restart` | Stop / restart daemon + tray (waits for clean release) | — |
+| `./run_local.sh cleanup` | Undo any throttling a crashed daemon left behind | `sandbox.db` |
+| `./run_local.sh status` / `report` / `explain <app>` | CLI views | `sandbox.db` |
+| `./run_local.sh override <app> --always-allow` | Hard rule: never throttle `<app>` | `sandbox.db` |
+| `./run_local.sh benchmark` | A/B battery benchmark (must be on battery) | `sandbox.db` / `powerlayer.db` |
+| `./install.sh` | Install as systemd user service + `orbit` CLI | `powerlayer.db` |
 
----
+## Modes: shadow, live, pause
 
-## 1. Running Unit & Integration Tests
-Before testing the daemon, ensure all components (storage, collector, RF model, policy engine, cgroup/tc enforcers) are running correctly:
+* **Shadow** — Orbit decides and logs ("would throttle …") but changes nothing.
+* **Live** — Orbit applies its decisions.
+* **Pause** — temporarily enforce nothing.
+
+Switch with the tray checkbox or `orbit mode shadow|live|pause|resume`
+(stored in `data/runtime/state.json`). Switching to shadow/pause releases every
+throttled app immediately. `config.yaml → shadow_mode` is only the default
+when no toggle has been set; Orbit never rewrites `config.yaml`.
+
+## What Orbit will never throttle
+
+* the **focused** app, an app **playing audio**, a **fullscreen** app;
+* anything when the focused app **cannot be detected** (fail-safe);
+* the desktop itself: compositor, bar, notifications, portals, audio stack,
+  `systemd*`, … (built-in whitelist, extended by `policy.whitelist`);
+* system services, your `session.slice` services, other users' processes,
+  kernel threads, and Orbit itself;
+* apps you marked with `orbit override <app> --always-allow` (a hard rule —
+  the model cannot overrule it).
+
+Throttling needs several consistent decisions in a row (`policy.throttle_votes`)
+and is undone instantly when you return to the app. Right after resume from
+suspend there is a grace period with no new throttles.
+
+## How throttling works
+
+On systemd desktops each app runs in its own unit
+(`app-firefox-1234.scope`, `app-flatpak-….scope`, …). Orbit runs
+
 ```bash
-./run_local.sh test
+systemctl --user set-property --runtime <unit> CPUWeight=50 IOWeight=20
 ```
-* **Expected Output:** `Results: 111 passed, 0 failed` (across all 6 test suites)
 
----
+and restores the previous values on release. No root needed, nothing written to
+disk, and every restriction is recorded in the DB first, so a crash, `kill -9`
+or power cut is undone at the next start (or by `ExecStopPost` / `run_local.sh cleanup`).
 
-## 2. Local Testing with Real Data
-To test how Orbit throttles background applications using your actual system processes and real-time battery levels:
+Apps started directly by a compositor without a unit (e.g. Hyprland `exec`
+without uwsm) share the root-owned `session-N.scope` and **cannot** be throttled
+without root. `orbit status` / `orbit explain` say so. Launch them with
+`uwsm app -- <cmd>`, `app2unit`, or `systemd-run --user --scope <cmd>` to make
+them throttleable.
 
-1. **Start the local daemon and tray**:
-   To test with real-time data:
-   ```bash
-   ./run_local.sh start
-   ```
-   * *This launches the daemon in background and writes logs to `data/runtime/sandbox.log`.*
-2. **Interact with the CLI**:
-   * Show live tracking status: `./run_local.sh status`
-   * Check battery savings report: `./run_local.sh report`
-   * Add a case-insensitive override to force-throttle an app (e.g. Discord):
-     ```bash
-     ./run_local.sh override Discord --always-throttle
-     ```
-   * Explain current decision log for Discord: `./run_local.sh explain Discord`
-3. **Stop background services**:
-   ```bash
-   ./run_local.sh stop
-   ```
+Per-app **network** limiting is optional (`./install.sh --with-network`, then
+`enforcer.network.enabled: true`). It uses a small validated root helper
+(nftables `socket cgroupv2` mark + `tc` HTB/fw) and never limits the whole interface.
 
----
+## Desktop support
 
-## 3. Mentor Demonstration (Simulated Dashboard)
-To present the visual terminal visualizer to a mentor using simulated events:
+| Session | Focused-app detection | Idle detection |
+| :--- | :--- | :--- |
+| Hyprland | `hyprctl` (built in) | input-IRQ counters |
+| sway / i3 | `swaymsg` / `i3-msg` (built in) | input-IRQ counters |
+| niri | `niri msg` (built in) | input-IRQ counters |
+| KDE Plasma (X11/Wayland) | install `kdotool` | `org.freedesktop.ScreenSaver` |
+| GNOME (Wayland) | install the *Window Calls* extension | Mutter IdleMonitor |
+| Any X11 WM | `xdotool` or `xprop` | `xprintidle` / IRQ counters |
+
+Without focused-app detection Orbit logs decisions but never throttles.
+
+## First run on any distro
+
 ```bash
-./run_local.sh start --demo
+./run_local.sh start        # or ./install.sh — run as your normal user, NOT with sudo
 ```
-* **What it does**: 
-  1. Auto-seeds `demo.db` with realistic application events and your current live battery percentage.
-  2. Launches the simulation visualizer (`tools/demo_live.py`).
-  3. Displays CPU usage, battery capacity, dynamic cgroup buffer flushes, and active ML-based throttling decisions in real-time.
-* **To check demo statistics on the CLI**:
-  * `./run_local.sh demo-status`
-  * `./run_local.sh demo-report`
-  * `./run_local.sh demo-explain dropbox`
+The first run checks what is missing (Python venv, PyGObject/GTK3, AppIndicator,
+libnotify, icon theme, `pactl`, X11 window tools), shows the exact
+package command for your distro (apt / dnf / pacman / zypper / xbps / apk / eopkg),
+asks **once**, then asks for your sudo password **once** and installs it. It also
+creates `.venv`, installs the Python packages and (re)trains the model if your
+scikit-learn can't load it. Setup is then remembered (`data/runtime/.setup-state`):
+later starts skip all checks. If you say no, Orbit still runs (without tray /
+notifications) and won't ask again — run `./run_local.sh setup` to install later.
 
----
+Tested in containers: Kali Rolling, Ubuntu 24.04, Debian 13, Fedora 43, Arch, openSUSE Tumbleweed.
 
-## 4. Run the Battery Savings Benchmark (Phases A/B)
-To verify the exact battery savings (% per hour and runtime extension) of your computer with and without Orbit:
+**Tray:** uses AppIndicator (StatusNotifier) when a tray host is running (KDE,
+XFCE ≥4.16, waybar `tray` module, GNOME + AppIndicator extension), otherwise the
+classic X11 system tray (XFCE/LXDE/i3bar). Force one with
+`ORBIT_TRAY_BACKEND=statusicon|appindicator`.
+
+| Icon | Meaning |
+| :--- | :--- |
+| teal planet | **Active** — live, nothing slowed right now |
+| amber planet | **Saving battery** — one or more apps are slowed down |
+| indigo planet | **Shadow** — observing only, nothing is changed |
+| grey planet | **Paused** or daemon not running |
+
+The menu shows status, battery and slowed apps, opens the dashboard / battery
+report, switches **Live / Shadow / Paused**, restarts Orbit and shows logs. It is
+plain text, so it looks the same on every desktop theme. Icons are a standard
+freedesktop `hicolor` set (SVG + PNG 16–256 px in `assets/icons/hicolor`,
+generated by `scripts/render_icons.py`) installed to `~/.local/share/icons`.
+
+## Running locally
+
 ```bash
-# Run 10-minute baseline (Orbit OFF) + 10-minute active (Orbit ON)
-./run_local.sh benchmark
-
-# For a quicker test (5 minutes per phase)
-./run_local.sh benchmark --duration 5
+./run_local.sh start          # daemon (defaults to live) + tray
+./run_local.sh status         # heartbeat, mode, capabilities, throttled apps, decisions
+./run_local.sh explain zen    # why was zen (not) throttled?
+./run_local.sh stop
 ```
-* *Unplug your laptop charger before running.*
-* *It automatically detects if you are running locally or in production systemd, starting/stopping the correct daemon, and writes a markdown report comparing before vs after to `data/runtime/evaluation_report.md`.*
 
----
+## Benchmark
 
-## 5. Production Service Installation (Boot Auto-Start)
-To deploy Orbit globally on your machine as a system-wide service:
 ```bash
-chmod +x install.sh
-./install.sh
+./run_local.sh benchmark --duration 15
 ```
-* **What it does**: 
-  1. Installs package dependencies and registers `powerlayer.service` (daemon) + `powerlayer-tray.service` (tray indicator) in systemd.
-  2. Sets up passwordless `sudo` rules for `tc` network shaping.
-  3. Registers a global `/usr/local/bin/orbit` command link.
-* **Production Commands**: Once installed, you can use the global CLI command directly:
-  * `orbit status`
-  * `orbit report`
-  * `orbit explain <app>`
-  * `orbit override <app> --always-allow`
-  * `orbit benchmark`
+Unplug the charger first (the benchmark refuses to run on AC and aborts a phase
+if the charger is connected). Phase A stops whichever Orbit daemon is running
+(systemd or local); Phase B starts it. Drain is measured from the battery's
+energy counter (W), not only the 1 %-step capacity. Run Orbit in **live** mode,
+otherwise both phases measure the same thing. Report: `data/runtime/evaluation_report.md`.
+
+## Install (auto-start)
+
+```bash
+./install.sh                 # run as your normal user — never with sudo
+./install.sh --system-deps   # install missing distro packages without the Y/n question
+./install.sh --with-network  # also install the optional network helper (asks for sudo once)
+./install.sh --uninstall
+```
+Creates a `.venv` (works on PEP 668 distros), installs `orbit.service` +
+`orbit-tray.service` (user units) and an XDG autostart entry, and puts the
+`orbit` CLI in `~/.local/bin`. Logs: `journalctl --user -u orbit -f`.
+
+## Privacy
+
+All data stays local in `data/runtime/*.db` (which apps ran, CPU use, decisions).
+`orbit purge --yes` deletes the history (`--older-than DAYS` to keep recent data);
+retention is configured under `storage:` in `config.yaml`.

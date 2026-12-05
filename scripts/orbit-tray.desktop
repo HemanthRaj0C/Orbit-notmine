@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Orbit tray
+Comment=Start the Orbit battery manager tray indicator
+Exec=sh -c 'systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK NIRI_SOCKET XAUTHORITY 2>/dev/null; systemctl --user start orbit-tray.service'
+Icon=orbit
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

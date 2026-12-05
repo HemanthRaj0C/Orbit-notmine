@@ -64,6 +64,7 @@ def _make_model(label: str = "idle_likely", conf: float = 0.95) -> MagicMock:
 def _make_corrector(factor: float = 1.0) -> MagicMock:
     """Stub corrector that passes through or applies a fixed factor."""
     corrector = MagicMock()
+    corrector.get_mode.return_value = None
     def apply(app, label, conf):
         if factor == 1.0:
             return (label, conf)
@@ -242,28 +243,95 @@ def _():
 
 # ── Cooldown guard tests ──────────────────────────────────────────────────────
 
-print("\n── Cooldown Guard ───────────────────────────────────")
+print("\n── No PID cooldown (hysteresis lives in the state machine) ──")
 
-@test("cooldown: second throttle on same PID within window → skip")
-def _():
-    engine, _ = _policy(
-        shadow=False, label="idle_likely", conf=0.99,
-        extra_cfg={"cooldown_seconds": 120}
-    )
-    pid = 600
-    d1 = engine.decide(_event("dropbox", pid), history_count=30)
-    assert d1.action == "throttle"
-    d2 = engine.decide(_event("dropbox", pid), history_count=30)
-    assert d2.action == "skip", f"Expected skip on cooldown, got {d2.action}"
-    assert "cooldown" in d2.reason
-
-
-@test("cooldown: different PID throttles independently")
+@test("repeat decisions: engine keeps voting throttle (no cooldown→skip flapping)")
 def _():
     engine, _ = _policy(shadow=False, label="idle_likely", conf=0.99)
-    engine.decide(_event("dropbox", 700), history_count=30)  # throttle PID 700
-    d = engine.decide(_event("dropbox", 701), history_count=30)  # different PID
+    d1 = engine.decide(_event("dropbox", 600), history_count=30)
+    d2 = engine.decide(_event("dropbox", 600), history_count=30)
+    assert d1.action == d2.action == "throttle"
+    assert d1.vote == d2.vote == "throttle"
+
+
+@test("different PID throttles independently")
+def _():
+    engine, _ = _policy(shadow=False, label="idle_likely", conf=0.99)
+    engine.decide(_event("dropbox", 700), history_count=30)
+    d = engine.decide(_event("dropbox", 701), history_count=30)
     assert d.action == "throttle", f"Expected throttle for different PID, got {d.action}"
+
+
+print("\n── Hard overrides & safety context ─────────────────")
+
+def _mode_corrector(mode):
+    c = _make_corrector()
+    c.get_mode.return_value = mode
+    return c
+
+@test("override always-allow beats a 0.99 background_unused prediction")
+def _():
+    engine, _ = _policy(shadow=False, label="background_unused", conf=0.99)
+    engine._corrector = _mode_corrector("always-allow")
+    d = engine.decide(_event("spotify", 1), history_count=30)
+    assert d.action == "allow" and d.vote == "release", d
+
+@test("override always-throttle throttles even when the model says active (not foreground)")
+def _():
+    engine, _ = _policy(shadow=False, label="active_needed", conf=0.95)
+    engine._corrector = _mode_corrector("always-throttle")
+    d = engine.decide(_event("updater", 2), history_count=0)
+    assert d.action == "throttle", d
+
+@test("override always-throttle never throttles the FOREGROUND app")
+def _():
+    engine, _ = _policy(shadow=False, label="background_unused", conf=0.99)
+    engine._corrector = _mode_corrector("always-throttle")
+    d = engine.decide({**_event("updater", 3), "foreground": True}, history_count=30)
+    assert d.action == "allow" and d.vote == "release"
+
+@test("audio / fullscreen apps are allowed and released immediately")
+def _():
+    engine, _ = _policy(shadow=False, label="background_unused", conf=0.99)
+    for flag in ("audio", "fullscreen"):
+        d = engine.decide({**_event("mpv", 4), flag: True}, history_count=30)
+        assert d.action == "allow" and d.vote == "release", (flag, d)
+
+@test("unknown foreground (no provider) → never throttle")
+def _():
+    engine, _ = _policy(shadow=False, label="background_unused", conf=0.99)
+    d = engine.decide({**_event("dropbox", 5), "foreground_known": False}, history_count=30)
+    assert d.action == "skip" and d.vote == "release"
+
+@test("protected app (system/session service) is skipped")
+def _():
+    engine, _ = _policy(shadow=False, label="background_unused", conf=0.99)
+    d = engine.decide({**_event("tracker", 6), "protected": "session service"}, history_count=30)
+    assert d.action == "skip" and "protected" in d.reason
+
+@test("whitelist globs match case-insensitively (systemd* → systemd-journald)")
+def _():
+    engine, _ = _policy(shadow=False, label="background_unused", conf=0.99,
+                        extra_cfg={"whitelist": ["systemd*", "Hyprland"]})
+    assert engine.decide(_event("systemd-journald", 7), history_count=30).action == "skip"
+    assert engine.decide(_event("hyprland", 8), history_count=30).action == "skip"
+
+@test("shadow mode still votes throttle (so the state machine can report 'would throttle')")
+def _():
+    engine, _ = _policy(shadow=True, label="background_unused", conf=0.99)
+    d = engine.decide(_event("dropbox", 9), history_count=30)
+    assert d.action == "skip" and d.vote == "throttle" and d.shadow_mode
+
+@test("low confidence → hold (keep current state)")
+def _():
+    engine, _ = _policy(shadow=False, label="idle_likely", conf=0.6)
+    assert engine.decide(_event("zen", 10), history_count=30).vote == "hold"
+
+@test("log=False does not write action_log")
+def _():
+    engine, conn = _policy(shadow=False, label="idle_likely", conf=0.6)
+    engine.decide(_event("zen", 11), history_count=30, log=False)
+    assert conn.execute("SELECT COUNT(*) FROM action_log").fetchone()[0] == 0
 
 
 # ── Correction layer integration ──────────────────────────────────────────────
@@ -315,16 +383,11 @@ def _():
 @test("stats: returns correct throttle/allow/skip counts")
 def _():
     engine, _ = _policy(shadow=False, label="background_unused", conf=0.99)
-    # PID 1100 throttles, then cooldown skip on second call
-    engine.decide(_event("dropbox", 1100), history_count=30)
-    engine.decide(_event("dropbox", 1100), history_count=30)  # cooldown
-    # Different PID, active → allow
-    engine2, _ = _policy(shadow=False, label="active_needed", conf=0.95)
-    engine2.decide(_event("firefox", 1200), history_count=30)
-
+    engine.decide(_event("dropbox", 1100), history_count=30)            # throttle
+    engine.decide(_event("systemd", 1101), history_count=30)            # whitelisted → skip
     s = engine.stats()
     assert s["throttle"] == 1
-    assert s["skip"] >= 1
+    assert s["skip"] == 1
 
 
 # ── Snapshot batch processing ─────────────────────────────────────────────────

@@ -19,8 +19,9 @@ import logging
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -34,34 +35,126 @@ _SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 # Connection factory
 # ─────────────────────────────────────────────────────────────────────────────
 
-def get_connection(db_path: str | Path = _DEFAULT_DB_PATH) -> sqlite3.Connection:
+def get_connection(
+    db_path: str | Path = _DEFAULT_DB_PATH,
+    *,
+    readonly: bool = False,
+) -> sqlite3.Connection:
     """
-    Open (or create) the SQLite database, apply the schema, and return the
-    connection.  Enables WAL mode and sensible PRAGMAs.
+    Open (or create) the SQLite database, apply the schema + migrations, and
+    return the connection.  Enables WAL mode and sensible PRAGMAs.
 
-    Call once at startup; reuse the returned connection everywhere.
+    The connection is in autocommit mode (isolation_level=None).  Use
+    `transaction(conn)` for multi-statement atomic writes — note that
+    `with conn:` does NOT open a transaction in autocommit mode.
     """
     db_path = Path(db_path)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    if readonly:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True,
+                               check_same_thread=False, isolation_level=None, timeout=5)
+        conn.execute("PRAGMA busy_timeout=5000;")
+        return conn
 
+    db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(
         str(db_path),
         check_same_thread=False,   # we guard writes with a Lock ourselves
-        isolation_level=None,       # autocommit — we manage transactions manually
+        isolation_level=None,       # autocommit — transactions via transaction()
+        timeout=10,
     )
 
     # Performance / safety PRAGMAs
+    conn.execute("PRAGMA busy_timeout=10000;")        # wait instead of "database is locked"
     conn.execute("PRAGMA journal_mode=WAL;")         # concurrent reads during writes
     conn.execute("PRAGMA synchronous=NORMAL;")        # safe + fast (not FULL)
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.execute("PRAGMA cache_size=-8000;")          # 8 MB page cache
 
-    # Apply schema (all statements are idempotent)
-    schema_sql = _SCHEMA_PATH.read_text()
-    conn.executescript(schema_sql)
+    # Apply schema (all statements are idempotent) then migrate older DBs
+    conn.executescript(_SCHEMA_PATH.read_text())
+    migrate(conn)
 
-    logger.info("SQLite connection opened: %s (WAL mode)", db_path)
+    logger.debug("SQLite connection opened: %s (WAL mode)", db_path)
     return conn
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """
+    Atomic BEGIN … COMMIT / ROLLBACK that works for autocommit connections
+    (isolation_level=None) as well as default-mode connections.
+    """
+    if conn.in_transaction:
+        # Nested use: become a savepoint so an inner failure rolls back only itself.
+        name = f"sp_{id(conn)}_{time.monotonic_ns()}"
+        conn.execute(f"SAVEPOINT {name}")
+        try:
+            yield conn
+        except BaseException:
+            conn.execute(f"ROLLBACK TO {name}")
+            conn.execute(f"RELEASE {name}")
+            raise
+        conn.execute(f"RELEASE {name}")
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """Bring databases created by older Orbit versions up to the current schema."""
+    adds = {
+        "events": [("io_bytes", "INTEGER DEFAULT NULL"), ("on_ac", "INTEGER DEFAULT NULL")],
+        "events_hourly": [("avg_battery_pct", "REAL DEFAULT NULL")],
+        "user_corrections": [("mode", "TEXT DEFAULT NULL")],
+    }
+    for table, cols in adds.items():
+        have = _columns(conn, table)
+        for col, decl in cols:
+            if col not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+
+    # user_corrections.app_name must be case-insensitive (Discord == discord).
+    sql = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='user_corrections'"
+    ).fetchone()
+    if sql and "NOCASE" not in sql[0].upper():
+        with transaction(conn):
+            conn.execute("ALTER TABLE user_corrections RENAME TO user_corrections_old")
+            conn.execute(
+                """CREATE TABLE user_corrections (
+                       app_name TEXT PRIMARY KEY COLLATE NOCASE,
+                       correction_factor REAL DEFAULT 1.0,
+                       observation_count INTEGER DEFAULT 0,
+                       last_updated_ts INTEGER,
+                       mode TEXT DEFAULT NULL)"""
+            )
+            # keep the most recently updated row per case-insensitive name
+            conn.execute(
+                """INSERT OR REPLACE INTO user_corrections
+                       (app_name, correction_factor, observation_count, last_updated_ts, mode)
+                   SELECT lower(app_name), correction_factor, observation_count,
+                          last_updated_ts, mode
+                   FROM user_corrections_old
+                   ORDER BY COALESCE(last_updated_ts, 0) ASC"""
+            )
+            conn.execute("DROP TABLE user_corrections_old")
+    # Legacy factor-only overrides → explicit hard-rule modes.
+    conn.execute(
+        """UPDATE user_corrections SET mode = CASE
+               WHEN correction_factor >= 2.0 THEN 'always-allow'
+               WHEN correction_factor <= 0.5 THEN 'always-throttle'
+               ELSE NULL END
+           WHERE mode IS NULL AND observation_count > 0 AND correction_factor != 1.0"""
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -86,9 +179,9 @@ class BatchedWriter:
 
     _INSERT_EVENT = """
         INSERT INTO events (timestamp, app_name, pid, event_type,
-                            cpu_pct, net_bytes, battery_pct)
+                            cpu_pct, net_bytes, battery_pct, io_bytes, on_ac)
         VALUES (:timestamp, :app_name, :pid, :event_type,
-                :cpu_pct, :net_bytes, :battery_pct)
+                :cpu_pct, :net_bytes, :battery_pct, :io_bytes, :on_ac)
     """
 
     def __init__(
@@ -103,6 +196,8 @@ class BatchedWriter:
 
         self._buffer: list[dict[str, Any]] = []
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()      # one flush at a time on the shared connection
+        self._max_buffer = max(batch_size * 20, 1000)
         self._stop_event = threading.Event()
         self._flush_thread: threading.Thread | None = None
 
@@ -145,8 +240,10 @@ class BatchedWriter:
         row.setdefault("timestamp", int(time.time()))
         row.setdefault("pid", None)
         row.setdefault("cpu_pct", 0.0)
-        row.setdefault("net_bytes", 0)
+        row.setdefault("net_bytes", None)
         row.setdefault("battery_pct", None)
+        row.setdefault("io_bytes", None)
+        row.setdefault("on_ac", None)
 
         with self._lock:
             self._buffer.append(row)
@@ -168,12 +265,16 @@ class BatchedWriter:
             rows, self._buffer = self._buffer, []
 
         try:
-            with self._conn:   # context manager = BEGIN … COMMIT / ROLLBACK
+            with self._write_lock, transaction(self._conn):   # real BEGIN … COMMIT
                 self._conn.executemany(self._INSERT_EVENT, rows)
             logger.debug("Flushed %d rows to events table.", len(rows))
             return len(rows)
         except sqlite3.Error as exc:
-            logger.error("Flush failed (%s) — %d rows lost.", exc, len(rows))
+            # Atomic: nothing was written. Put the rows back (bounded) for a retry.
+            with self._lock:
+                self._buffer[:0] = rows[-self._max_buffer:]
+                del self._buffer[self._max_buffer:]
+            logger.error("Flush failed (%s) — %d rows kept for retry.", exc, len(rows))
             return 0
 
     # ── Timer loop (background thread) ────────────────────────────────────────

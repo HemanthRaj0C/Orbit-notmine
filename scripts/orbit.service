@@ -1,35 +1,28 @@
-# orbit.service
-# ─────────────────────────────────────────────────────────────────────────────
-# Orbit — Adaptive Battery Manager — Background Collector Daemon
-#
-# This is a USER-LEVEL systemd unit.
-# Install with:
-#   cp scripts/orbit.service ~/.config/systemd/user/
-#   systemctl --user daemon-reload
-#   systemctl --user enable --now orbit
-#
-# Or use the provided installer:  sudo ./install.sh
-# ─────────────────────────────────────────────────────────────────────────────
-
+# orbit.service — Orbit adaptive battery manager (systemd USER unit)
+# Installed by ./install.sh (run as your normal user, NOT with sudo).
+#   systemctl --user status orbit
+#   journalctl --user -u orbit -f
 [Unit]
-Description=Orbit Adaptive Battery Manager
-Documentation=file:///HOWTO_RUN.md
-After=graphical-session.target network-online.target
+Description=Orbit adaptive battery manager
+Documentation=file://@@PROJECT_ROOT@@/README.md
+# default.target (not graphical-session.target): many compositors (Hyprland,
+# sway, niri without uwsm) never activate graphical-session.target.  The daemon
+# finds the compositor socket in $XDG_RUNTIME_DIR by itself.
+After=default.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=simple
-ExecStart=@@PYTHON@@ @@PROJECT_ROOT@@/tools/powerlayer_daemon.py --live --interval 7 --db @@PROJECT_ROOT@@/data/runtime/powerlayer.db
-
+ExecStart=@@PYTHON@@ @@PROJECT_ROOT@@/tools/powerlayer_daemon.py --db @@PROJECT_ROOT@@/data/runtime/powerlayer.db
+# Safety net: undo any restriction even if the daemon was SIGKILLed / crashed.
+ExecStopPost=@@PYTHON@@ @@PROJECT_ROOT@@/tools/powerlayer_daemon.py --cleanup --db @@PROJECT_ROOT@@/data/runtime/powerlayer.db
 Restart=on-failure
 RestartSec=10
-StartLimitBurst=5
-StartLimitIntervalSec=60
-TimeoutStopSec=30
-
-Delegate=yes
-
-Environment="PYTHONUNBUFFERED=1"
-Environment="POWERLAYER_ROOT=@@PROJECT_ROOT@@"
+TimeoutStopSec=20
+# A battery saver should itself be light.
+Nice=5
+Environment=PYTHONUNBUFFERED=1
 
 [Install]
 WantedBy=default.target

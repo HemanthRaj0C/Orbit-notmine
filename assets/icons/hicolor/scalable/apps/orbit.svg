@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1E293B"/>
+      <stop offset="1" stop-color="#0B1220"/>
+    </linearGradient>
+    <radialGradient id="planet" cx="0.36" cy="0.32" r="0.78">
+      <stop offset="0" stop-color="#5EEAD4"/>
+      <stop offset="1" stop-color="#0F9488"/>
+    </radialGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#5EEAD4" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#5EEAD4" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#tile)"/>
+  <rect x="12.5" y="12.5" width="231" height="231" rx="51.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.08"/>
+  <circle cx="128" cy="128" r="92" fill="url(#glow)"/>
+  <g transform="translate(128 128) rotate(-24)" fill="none" stroke-linecap="round">
+    <path d="M -94 0 A 94 34 0 0 1 94 0" stroke="#F8FAFC" stroke-opacity="0.9" stroke-width="11"/>
+  </g>
+  <circle cx="128" cy="128" r="46" fill="url(#planet)"/>
+  <ellipse cx="112" cy="108" rx="15" ry="9" transform="rotate(-35 112 108)" fill="#FFFFFF" fill-opacity="0.35"/>
+  <g transform="translate(128 128) rotate(-24)" fill="none" stroke-linecap="round">
+    <path d="M -94 0 A 94 34 0 0 0 94 0" stroke="#F8FAFC" stroke-width="11"/>
+    <circle cx="72" cy="21.8" r="14" fill="#0B1220"/>
+    <circle cx="72" cy="21.8" r="10" fill="#F8FAFC"/>
+  </g>
+</svg>

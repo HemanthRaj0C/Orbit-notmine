@@ -1,150 +1,291 @@
 """
 enforcer/__init__.py
 ────────────────────
-Unified enforcer facade.
+Unified, crash-safe enforcer facade.  Works on *apps* (see collector/appid.py),
+not on single PIDs.
 
-The PolicyEngine calls enforce(decision) once per throttle decision.
-This module coordinates the two sub-enforcers:
-  - CgroupEnforcer  → CPU weight via /sys/fs/cgroup/powerlayer/
-  - NetworkEnforcer → Outbound rate via tc
+Backends, chosen per app:
+  1. systemd  — `systemctl --user set-property --runtime <unit> CPUWeight= IOWeight=`
+                on the app's own unit (no root, exact undo).   [preferred]
+  2. cgroup   — move PIDs into Orbit's cgroup and back to their ORIGINAL
+                cgroup on release (root / non-systemd setups).
+  3. network  — optional per-app egress shaping via the root helper.
 
-Both enforcers are individually optional — if either fails setup (e.g.
-no cgroup write access, no tc installed), the other still operates.
-Failures are always logged, never raised.
+Apps that live in a root-owned cgroup (e.g. everything started directly by a
+compositor into session-N.scope) cannot be throttled without root; they are
+reported as "not throttleable" instead of failing every cycle.  Launch apps
+with `uwsm app --`, `app2unit`, `systemd-run --user --scope` or a desktop
+launcher that creates app-*.scope units to make them throttleable.
 
-Usage:
-    from enforcer import Enforcer
-
-    enf = Enforcer(config)
-    enf.setup()
-    enf.enforce(decision)   # called by PolicyEngine on throttle decisions
-    enf.release(pid)        # called when policy flips back to active_needed
-    enf.teardown()          # called on daemon shutdown
+Crash safety:
+  Every restriction is written to the `active_restrictions` table BEFORE it is
+  applied and deleted after it is undone.  `reconcile()` (called at startup)
+  and `cleanup_database()` (systemd ExecStopPost / `--cleanup`) undo whatever a
+  previous run left behind — even after SIGKILL or a power cut.
 """
 
 from __future__ import annotations
 
+import json
 import logging
-from typing import TYPE_CHECKING, Any
+import os
+import sqlite3
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
-from enforcer.cgroup  import CgroupEnforcer
+from enforcer import systemd_scope
+from enforcer.cgroup import CgroupEnforcer, pid_starttime, _find_user_cgroup
 from enforcer.network import NetworkEnforcer
-
-if TYPE_CHECKING:
-    from policy.engine import Decision
 
 logger = logging.getLogger(__name__)
 
 
+@dataclass
+class Target:
+    """What to throttle: one app."""
+    key: str
+    name: str
+    units: list[str] = field(default_factory=list)
+    pids: list[int] = field(default_factory=list)
+    cgroups: list[str] = field(default_factory=list)
+
+
+def _user_cgroup_root() -> str:
+    uid = os.getuid()
+    return (f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/"
+            f"app.slice/orbit-throttle.scope" if uid else "/sys/fs/cgroup/orbit")
+
+
 class Enforcer:
-    """
-    Top-level enforcer. Coordinates CPU + Network throttling.
-
-    Parameters
-    ----------
-    config : full config dict from config.yaml
-    """
-
-    def __init__(self, config: dict[str, Any]) -> None:
-        self._config  = config
-        self._shadow  = config.get("shadow_mode", True)
-        self._cpu     = CgroupEnforcer(config)
-        self._net     = NetworkEnforcer(config)
-        self._ready   = False
+    def __init__(self, config: dict[str, Any], db_conn: sqlite3.Connection | None = None) -> None:
+        ecfg = config.get("enforcer", {})
+        self._cpu_weight = int(ecfg.get("cpu_throttle_weight", 20))
+        self._io_weight = int(ecfg.get("io_throttle_weight", 20))
+        root = ecfg.get("cgroup_root", "auto")
+        cg_cfg = {"enforcer": {"cgroup_root": _user_cgroup_root() if root in (None, "auto") else root,
+                               "cpu_throttle_weight": self._cpu_weight}}
+        self._conn = db_conn
+        self._systemd = False
+        self._cpu = CgroupEnforcer(cg_cfg)
+        self._cpu_raw_ready = False
+        self._net = NetworkEnforcer(config)
+        self._active: dict[str, Target] = {}      # app key → target currently throttled
+        self._unthrottleable: dict[str, str] = {} # app key → reason (logged once)
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
-    def setup(self, net_iface: str | None = None) -> dict[str, bool]:
-        """
-        Initialise both sub-enforcers.
-
-        Returns
-        -------
-        dict with 'cpu_ready' and 'net_ready' booleans.
-        """
-        cpu_ok = self._cpu.setup()
+    def setup(self, net_iface: str | None = None) -> dict[str, Any]:
+        self._systemd = systemd_scope.available()
+        # The raw cgroup backend is only useful when we can actually move
+        # processes (root, or a delegated subtree on non-systemd systems).
+        if os.geteuid() == 0 or not self._systemd:
+            self._cpu_raw_ready = self._cpu.setup()
         net_ok = self._net.setup(iface=net_iface)
-        self._ready = True   # facade is always "ready" even if subs failed
+        caps = self.capabilities()
+        logger.info("Enforcer ready: cpu/io=%s  network=%s", caps["cpu"], caps["network"])
+        return caps
 
-        if self._shadow:
-            logger.info(
-                "Enforcer running in SHADOW MODE — decisions are logged "
-                "but no throttling actions are executed."
-            )
-        else:
-            logger.info(
-                "Enforcer active. CPU throttle=%s  Network throttle=%s",
-                "✓" if cpu_ok else "✗ (skipped)",
-                "✓" if net_ok else "✗ (skipped)",
-            )
-        return {"cpu_ready": cpu_ok, "net_ready": net_ok}
+    def capabilities(self) -> dict[str, str]:
+        cpu = ("systemd-user-units" if self._systemd
+               else "raw-cgroup" if self._cpu_raw_ready else "unavailable")
+        net = self._net.status()
+        return {"cpu": cpu, "network": "ready" if net["ready"] else net["reason"]}
 
     def teardown(self) -> None:
-        """Release all throttled resources and clean up."""
-        self._cpu.teardown()
+        self.release_all()
         self._net.teardown()
-        self._ready = False
+        if self._cpu_raw_ready:
+            self._cpu.teardown()
         logger.info("Enforcer teardown complete.")
 
-    # ── Core interface ────────────────────────────────────────────────────────
+    # ── Throttle / release ────────────────────────────────────────────────────
 
-    def enforce(self, decision: "Decision") -> str | None:
-        """
-        Execute a throttle decision from the PolicyEngine.
+    def can_throttle(self, target: Target) -> str | None:
+        """None if throttleable, else a human-readable reason."""
+        if target.units and self._systemd:
+            return None
+        if self._cpu_raw_ready and target.pids:
+            return None
+        return ("runs in a root-owned session cgroup (not its own app unit); "
+                "launch it via `uwsm app --`, `app2unit` or `systemd-run --user --scope` "
+                "to make it throttleable")
 
-        Only called when decision.action == "throttle" and shadow_mode is False.
-        Returns a combined enforcer_cmd string for the action_log, or None.
-
-        Parameters
-        ----------
-        decision : Decision from PolicyEngine with action="throttle"
-        """
-        if self._shadow:
-            logger.debug(
-                "[SHADOW] Would throttle PID %d (%s)", decision.pid, decision.app_name
-            )
-            return f"[shadow] throttle pid={decision.pid} app={decision.app_name}"
-
-        if not self._ready:
-            logger.warning("Enforcer not set up — call setup() first.")
+    def throttle(self, target: Target) -> str | None:
+        """Apply a restriction. Returns the command string for the audit log, or None."""
+        if target.key in self._active:
+            return None
+        reason = self.can_throttle(target)
+        if reason:
+            if self._unthrottleable.get(target.key) != reason:
+                logger.info("Cannot throttle %s: %s", target.name, reason)
+                self._unthrottleable[target.key] = reason
             return None
 
-        parts: list[str] = []
+        cmds: list[str] = []
+        applied_units: list[str] = []
+        if target.units and self._systemd:
+            for unit in sorted(target.units):
+                row = f"unit:{unit}"
+                self._persist(row, "systemd", target, {"unit": unit, "props": None})
+                undo, cmd = systemd_scope.throttle_unit(unit, self._cpu_weight, self._io_weight)
+                if undo is None:
+                    self._unpersist(row)
+                    continue
+                self._persist(row, "systemd", target, {"unit": unit, "props": undo})
+                applied_units.append(unit)
+                cmds.append(cmd)
+        elif self._cpu_raw_ready:
+            for pid in target.pids:
+                start = pid_starttime(pid)
+                origin = _find_user_cgroup(pid)
+                row = f"pid:{pid}:{start}"
+                self._persist(row, "cgroup", target,
+                              {"pid": pid, "start": start, "origin": str(origin) if origin else None})
+                cmd = self._cpu.throttle(pid, target.name)
+                if cmd:
+                    cmds.append(cmd)
+                else:
+                    self._unpersist(row)
 
-        # CPU throttle
-        cpu_cmd = self._cpu.throttle(decision.pid, decision.app_name)
-        if cpu_cmd:
-            parts.append(f"cpu:{cpu_cmd}")
+        if not cmds:
+            return None
 
-        # Network throttle
-        net_cmd = self._net.throttle(decision.pid, decision.app_name)
+        net_cmd = self._net.throttle_app(target.key, target.cgroups)
         if net_cmd:
-            parts.append(f"net:{net_cmd}")
+            self._persist(f"net:{target.key}", "net", target,
+                          {"cgroups": target.cgroups, "iface": self._net.status()["interface"]})
+            cmds.append(net_cmd)
 
-        enforcer_cmd = " | ".join(parts) if parts else None
-        if not parts:
-            logger.debug(
-                "Throttle decision for PID %d — both enforcers skipped (no write access).",
-                decision.pid,
-            )
-        return enforcer_cmd
+        target.units = applied_units or target.units
+        self._active[target.key] = target
+        return " | ".join(cmds)
 
-    def release(self, pid: int, app_name: str = "") -> None:
-        """
-        Release throttle on a PID (called when policy flips to active_needed).
-        """
-        if self._shadow:
-            logger.debug("[SHADOW] Would release PID %d", pid)
+    def release(self, key: str) -> bool:
+        target = self._active.get(key)
+        if target is None:
+            return False
+        ok = True
+        for row, kind, undo in self._rows_for(key):
+            if self._undo(kind, undo):
+                self._unpersist(row)
+            else:
+                ok = False
+        if ok:
+            self._active.pop(key, None)
+        return ok
+
+    def release_all(self) -> int:
+        n = 0
+        for key in list(self._active):
+            n += int(self.release(key))
+        return n
+
+    def throttled_keys(self) -> list[str]:
+        return list(self._active)
+
+    def throttled_names(self) -> list[str]:
+        return sorted({t.name for t in self._active.values()})
+
+    # ── Crash recovery ────────────────────────────────────────────────────────
+
+    def reconcile(self) -> int:
+        """Undo every restriction recorded by a previous run. Returns rows undone."""
+        if self._conn is None:
+            return 0
+        rows = self._conn.execute(
+            "SELECT target, kind, undo FROM active_restrictions").fetchall()
+        done = 0
+        for target, kind, undo in rows:
+            try:
+                data = json.loads(undo or "{}")
+            except ValueError:
+                data = {}
+            if self._undo(kind, data):
+                self._unpersist(target)
+                done += 1
+        if rows:
+            logger.info("Recovered %d/%d leftover restrictions from a previous run.", done, len(rows))
+        return done
+
+    # ── Internals ─────────────────────────────────────────────────────────────
+
+    def _undo(self, kind: str, data: dict[str, Any]) -> bool:
+        try:
+            if kind == "systemd":
+                return systemd_scope.restore_unit(data["unit"], data.get("props"))
+            if kind == "cgroup":
+                pid, start = int(data["pid"]), data.get("start")
+                if pid_starttime(pid) != start:
+                    return True               # process gone / PID recycled: nothing to undo
+                if pid not in self._cpu.throttled_pids:
+                    self._cpu.adopt(pid, start, data.get("origin"))
+                return self._cpu.release(pid) or pid_starttime(pid) != start
+            if kind == "net":
+                return self._net.release_app(data.get("key", ""), data.get("cgroups") or [])
+        except Exception as exc:
+            logger.warning("Undo %s %s failed: %s", kind, data, exc)
+            return False
+        return True
+
+    def _rows_for(self, key: str) -> list[tuple[str, str, dict]]:
+        if self._conn is None:
+            t = self._active.get(key)
+            return [(f"unit:{u}", "systemd", {"unit": u, "props": {}}) for u in (t.units if t else [])]
+        out = []
+        for target, kind, undo in self._conn.execute(
+                "SELECT target, kind, undo FROM active_restrictions").fetchall():
+            data = json.loads(undo or "{}")
+            if data.get("key") == key:
+                out.append((target, kind, data))
+        return out
+
+    def _persist(self, row: str, kind: str, target: Target, undo: dict[str, Any]) -> None:
+        if self._conn is None:
             return
-        self._cpu.release(pid, app_name)
-        self._net.release(pid, app_name)
+        undo = {**undo, "key": target.key}
+        self._conn.execute(
+            """INSERT INTO active_restrictions (target, kind, app_name, applied_ts, undo)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(target) DO UPDATE SET undo = excluded.undo""",
+            (row, kind, target.name, int(time.time()), json.dumps(undo)),
+        )
+        if self._conn.in_transaction and self._conn.isolation_level is not None:
+            self._conn.commit()
 
-    # ── Status ────────────────────────────────────────────────────────────────
+    def _unpersist(self, row: str) -> None:
+        if self._conn is None:
+            return
+        self._conn.execute("DELETE FROM active_restrictions WHERE target = ?", (row,))
+        if self._conn.in_transaction and self._conn.isolation_level is not None:
+            self._conn.commit()
 
     def status(self) -> dict[str, Any]:
-        """Return status of both sub-enforcers (for CLI `status` command)."""
         return {
-            "shadow_mode": self._shadow,
-            "cpu":         self._cpu.status(),
-            "network":     self._net.status(),
+            "capabilities": self.capabilities(),
+            "throttled": {k: {"name": t.name, "units": t.units} for k, t in self._active.items()},
+            "network": self._net.status(),
         }
+
+
+def cleanup_database(db_path: str | Path, config: dict[str, Any] | None = None) -> int:
+    """Undo all persisted restrictions (used by ExecStopPost and `--cleanup`)."""
+    db_path = Path(db_path)
+    if not db_path.exists():
+        return 0
+    from storage.db import get_connection
+    conn = get_connection(db_path)
+    try:
+        cfg = config or {"enforcer": {}}
+        enf = Enforcer(cfg, conn)
+        enf._systemd = systemd_scope.available()
+        if os.geteuid() == 0 or not enf._systemd:
+            enf._cpu_raw_ready = enf._cpu.setup()
+        n = enf.reconcile()
+        if cfg.get("enforcer", {}).get("network", {}).get("enabled"):
+            enf._net.setup()
+            enf._net.teardown()
+        return n
+    finally:
+        conn.close()
