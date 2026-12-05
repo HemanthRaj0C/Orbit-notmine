@@ -175,7 +175,7 @@ usage() {
     echo -e "    restart-daemon        Restart only the daemon (used by the tray)"
     echo -e "    cleanup               Undo any throttling left behind by a crashed daemon"
     echo -e "    benchmark             Run A/B battery saving benchmark test"
-    echo -e "    test                  Run the unit test suite"
+    echo -e "    test [pytest args]    Run the pytest suite (e.g. test -k policy)"
     echo -e "    e2e                   Run the quick 6-step model pipeline check"
     echo ""
     echo -e "  ${BOLD}CLI Commands (sandbox.db / local test):${RESET}"
@@ -235,18 +235,16 @@ case "$COMMAND" in
         "$PYTHON" "$PROJECT_ROOT/evaluation/benchmark.py" "${@:2}"
         ;;
     test)
-        info "Running Orbit Unit Test Suite..."
-        errors=0
-        for test_file in "$PROJECT_ROOT"/tests/test_*.py; do
-            info "Running $(basename "$test_file")..."
-            if ! "$PYTHON" "$test_file"; then
-                errors=$((errors + 1))
-            fi
-        done
-        if [[ $errors -eq 0 ]]; then
+        if ! "$PYTHON" -c "import pytest" 2>/dev/null; then
+            info "pytest not found in the venv — installing dev requirements (requirements-dev.txt)..."
+            "$PYTHON" -m pip install -q -r "$PROJECT_ROOT/requirements-dev.txt" \
+                || err "Could not install requirements-dev.txt into the venv."
+        fi
+        info "Running Orbit test suite (pytest)..."
+        if (cd "$PROJECT_ROOT" && "$PYTHON" -m pytest "${@:2}"); then
             ok "All tests passed successfully!"
         else
-            err "$errors test suite(s) failed."
+            err "Test suite failed (see pytest output above)."
         fi
         ;;
     status)

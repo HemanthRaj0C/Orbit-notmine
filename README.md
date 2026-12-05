@@ -14,7 +14,7 @@ cd /home/hemanth/Ccp_CSBS/powerlayer
 | Command | Action | Database |
 | :--- | :--- | :--- |
 | `./run_local.sh setup` | Check/install everything Orbit needs (asks before sudo) | — |
-| `./run_local.sh test` | Run all unit/integration test suites | temporary |
+| `./run_local.sh test [pytest args]` | Run the pytest suite (e.g. `test -k policy`); installs `requirements-dev.txt` on first use | temporary |
 | `./run_local.sh e2e` | Quick 6-step model/pipeline check | `sandbox.db` |
 | `./run_local.sh start` | Start daemon + tray on real data (no install needed) | `sandbox.db` |
 | `./run_local.sh start --demo` | Simulated TUI dashboard (mentor demo) | `demo.db` |
