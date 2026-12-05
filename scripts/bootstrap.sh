@@ -43,11 +43,13 @@ _bs_fail() { echo -e "  \033[0;31m✗\033[0m  $*" >&2; }
 # ── Distro / package manager ─────────────────────────────────────────────────
 bs_detect_distro() {
     BS_ID="unknown"; BS_LIKE=""; BS_NAME="Linux"
-    if [[ -r /etc/os-release ]]; then
-        # shellcheck disable=SC1091
-        BS_ID="$(. /etc/os-release; echo "${ID:-unknown}")"
-        BS_LIKE="$(. /etc/os-release; echo "${ID_LIKE:-}")"
-        BS_NAME="$(. /etc/os-release; echo "${PRETTY_NAME:-$ID}")"
+    # ORBIT_OS_RELEASE lets the tests point at a fake os-release file.
+    local osr="${ORBIT_OS_RELEASE:-/etc/os-release}"
+    if [[ -r "$osr" ]]; then
+        # shellcheck disable=SC1090,SC1091
+        BS_ID="$(. "$osr"; echo "${ID:-unknown}")"
+        BS_LIKE="$(. "$osr"; echo "${ID_LIKE:-}")"
+        BS_NAME="$(. "$osr"; echo "${PRETTY_NAME:-$ID}")"
     fi
     BS_FAMILY=""
     for id in $BS_ID $BS_LIKE; do
