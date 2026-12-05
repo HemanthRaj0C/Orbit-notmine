@@ -33,9 +33,5 @@ model/base_model.joblib
 .coverage
 htmlcov/
 
-# Test / coverage artifacts
-.pytest_cache/
-.coverage
 .coverage.*
-htmlcov/
 coverage.xml

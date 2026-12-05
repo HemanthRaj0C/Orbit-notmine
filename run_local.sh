@@ -241,11 +241,13 @@ case "$COMMAND" in
                 || err "Could not install requirements-dev.txt into the venv."
         fi
         info "Running Orbit test suite (pytest)..."
-        if (cd "$PROJECT_ROOT" && "$PYTHON" -m pytest "${@:2}"); then
-            ok "All tests passed successfully!"
-        else
-            err "Test suite failed (see pytest output above)."
-        fi
+        rc=0
+        (cd "$PROJECT_ROOT" && "$PYTHON" -m pytest "${@:2}") || rc=$?
+        case $rc in
+            0) ok "All tests passed successfully!" ;;
+            5) warn "No tests matched the given selection." ;;
+            *) err "Test suite failed (see pytest output above)." ;;
+        esac
         ;;
     status)
         "$PYTHON" "$PROJECT_ROOT/cli/__init__.py" --db "$PROJECT_ROOT/data/runtime/sandbox.db" status "${@:2}"
