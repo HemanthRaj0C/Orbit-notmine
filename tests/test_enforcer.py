@@ -238,7 +238,9 @@ def test_network_per_app_marks_go_only_through_sudo_helper():
     with tempfile.NamedTemporaryFile() as helper:
         enf = NetworkEnforcer(cfg, helper=Path(helper.name))
         ok = MagicMock(returncode=0, stdout="", stderr="")
+        # sudo itself is mocked away: the test must not depend on sudo being installed.
         with patch("enforcer.network.os.geteuid", return_value=1000), \
+             patch("enforcer.network.shutil.which", return_value="/usr/bin/sudo"), \
              patch("subprocess.run", return_value=ok) as run:
             assert enf.setup(iface="wlan0") is True
             cmd = enf.throttle_app("unit:app-x.scope", ["/user.slice/app-x.scope"])

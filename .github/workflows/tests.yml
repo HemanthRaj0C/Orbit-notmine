@@ -33,12 +33,18 @@ jobs:
     container: fedora:latest
     steps:
       - name: Install system packages
-        run: dnf install -y --setopt=install_weak_deps=False git python3 python3-pip python3-gobject gtk3 bash procps-ng
+        run: dnf install -y --setopt=install_weak_deps=False git python3 python3-pip python3-gobject gtk3 bash procps-ng util-linux shadow-utils
       - uses: actions/checkout@v4
       - name: Create venv (sees the distro's PyGObject) and install dependencies
         run: |
           python3 -m venv --system-site-packages /opt/venv
           /opt/venv/bin/python -m pip install --upgrade pip
           /opt/venv/bin/pip install -r requirements-dev.txt
-      - name: Run tests
-        run: /opt/venv/bin/python -m pytest -m "not systemd_user"
+      # Containers run as root, and Orbit deliberately ignores processes of system
+      # accounts (uid < 1000) when it runs as root — run the suite as a normal user,
+      # like on a real desktop and on the Ubuntu runner.
+      - name: Run tests (as an unprivileged user)
+        run: |
+          useradd -m -u 1001 tester
+          chown -R tester "$GITHUB_WORKSPACE"
+          runuser -u tester -- /opt/venv/bin/python -m pytest -m "not systemd_user"
