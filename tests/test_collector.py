@@ -6,16 +6,13 @@ Acceptance tests for the collector layer.
 Tests are designed to be hermetic — they don't depend on real battery/PSI
 hardware being present and degrade gracefully when running in a VM or CI.
 
-Run with:  python tests/test_collector.py
+Run with:  python -m pytest tests/test_collector.py -v
 """
 
 from __future__ import annotations
 
-import sys
 import time
 from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from collector.proc_reader import (
     snapshot_processes,
@@ -210,51 +207,3 @@ def test_net_bytes_increase_over_time():
     assert rx2 >= rx1, f"rx decreased: {rx1} → {rx2}"
     assert tx2 >= tx1, f"tx decreased: {tx1} → {tx2}"
     print(f"  ✓ Net counters monotonically increasing  Δrx={rx2-rx1}  Δtx={tx2-tx1}")
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Runner
-# ─────────────────────────────────────────────────────────────────────────────
-
-if __name__ == "__main__":
-    tests = [
-        # proc_reader
-        test_snapshot_returns_list,
-        test_snapshot_row_schema,
-        test_snapshot_cpu_pct_type,
-        test_snapshot_event_type_values,
-        test_system_cpu_pct,
-        test_system_memory,
-        test_idle_detection_returns_int,
-        # psi_reader
-        test_psi_available_check,
-        test_cgroup_v2_check,
-        test_psi_returns_none_or_dict,
-        test_psi_all_keys,
-        # monitor helpers
-        test_detect_battery_path,
-        test_detect_network_interface,
-        test_read_net_bytes,
-        test_net_bytes_increase_over_time,
-    ]
-
-    print("\n═══════════════════════════════════════════")
-    print("  PowerLayer — Collector Tests")
-    print("═══════════════════════════════════════════\n")
-
-    passed = failed = 0
-    for test in tests:
-        print(f"▶ {test.__name__}")
-        try:
-            test()
-            passed += 1
-        except Exception as exc:
-            print(f"  ✗ FAILED: {exc}")
-            import traceback; traceback.print_exc()
-            failed += 1
-        print()
-
-    print("═══════════════════════════════════════════")
-    print(f"  Results: {passed} passed, {failed} failed")
-    print("═══════════════════════════════════════════\n")
-    sys.exit(0 if failed == 0 else 1)

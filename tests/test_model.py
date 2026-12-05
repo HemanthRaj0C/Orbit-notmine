@@ -10,16 +10,12 @@ Tests for the PowerLayer model layer:
 from __future__ import annotations
 
 import sqlite3
-import sys
-import tempfile
 import traceback
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-
-_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(_ROOT))
+import pytest
 
 from model.features import (
     engineer_features,
@@ -57,71 +53,50 @@ def _make_sample_df(n: int = 60) -> pd.DataFrame:
     })
 
 
-# ── Test runner ───────────────────────────────────────────────────────────────
-
-_results: list[tuple[str, bool, str]] = []
-
-
-def test(name: str):
-    """Decorator to register tests."""
-    def decorator(fn):
-        try:
-            fn()
-            _results.append((name, True, ""))
-            print(f"  ✓ {name}")
-        except Exception as exc:
-            _results.append((name, False, str(exc)))
-            print(f"  ✗ {name}")
-            print(f"      {exc}")
-        return fn
-    return decorator
-
-
 # ── Feature engineering tests ─────────────────────────────────────────────────
 
-print("\n── Feature Engineering ──────────────────────────────")
 
-@test("engineer_features: correct output columns")
-def _():
+def test_engineer_features_correct_output_columns():
+    """engineer_features: correct output columns"""
     df = _make_sample_df(30)
     X = engineer_features(df)
     expected = get_feature_names()
     assert list(X.columns) == expected, f"Got {list(X.columns)}"
 
 
-@test("engineer_features: no NaN values")
-def _():
+def test_engineer_features_no_nan_values():
+    """engineer_features: no NaN values"""
     df = _make_sample_df(30)
     X = engineer_features(df)
     assert not X.isnull().any().any(), "NaN values found in engineered features"
 
 
-@test("engineer_features: shape matches (n_rows, n_features)")
-def _():
+def test_engineer_features_shape_matches_n_rows_n_features():
+    """engineer_features: shape matches (n_rows, n_features)"""
     n = 50
     df = _make_sample_df(n)
     X = engineer_features(df)
     assert X.shape == (n, len(get_feature_names())), f"Shape mismatch: {X.shape}"
 
 
-@test("engineer_features: one-hot category columns are 0/1 only")
-def _():
+def test_engineer_features_one_hot_category_columns_are_0_1_only():
+    """engineer_features: one-hot category columns are 0/1 only"""
     df = _make_sample_df(30)
     X = engineer_features(df)
     cat_cols = [c for c in X.columns if c.startswith("cat_")]
     assert set(X[cat_cols].values.flatten()).issubset({0.0, 1.0})
 
 
-@test("engineer_features: bool column from 'true'/'false' strings")
-def _():
+def test_engineer_features_bool_column_from_true_false_strings():
+    """engineer_features: bool column from 'true'/'false' strings"""
     df = _make_sample_df(20)
     df["within_typical_active_hours"] = "true"
     X = engineer_features(df)
     assert (X["within_typical_active_hours"] == 1.0).all()
 
 
-@test("engineer_single: returns single-row DataFrame")
-def _():
+def test_engineer_single_returns_single_row_dataframe():
+    """engineer_single: returns single-row DataFrame"""
     event = {
         "time_since_last_foreground": 120,
         "sync_freq_ratio": 1.2,
@@ -133,8 +108,8 @@ def _():
     assert X.shape == (1, len(get_feature_names()))
 
 
-@test("engineer_single: cold-start (no history) defaults trend to 0.0")
-def _():
+def test_engineer_single_cold_start_no_history_defaults_trend_to_0_0():
+    """engineer_single: cold-start (no history) defaults trend to 0.0"""
     event = {
         "time_since_last_foreground": 60,
         "sync_freq_ratio": 1.0,
@@ -146,8 +121,8 @@ def _():
     assert X["cpu_trend_last_3_cycles"].iloc[0] == 0.0
 
 
-@test("engineer_single: cpu_history computes correct trend direction")
-def _():
+def test_engineer_single_cpu_history_computes_correct_trend_direction():
+    """engineer_single: cpu_history computes correct trend direction"""
     event = {
         "time_since_last_foreground": 30,
         "sync_freq_ratio": 1.1,
@@ -160,8 +135,8 @@ def _():
     assert X["cpu_trend_last_3_cycles"].iloc[0] > 0, "Rising history should give positive trend"
 
 
-@test("encode_labels / decode_labels: roundtrip")
-def _():
+def test_encode_labels_decode_labels_roundtrip():
+    """encode_labels / decode_labels: roundtrip"""
     labels = pd.Series(["active_needed", "idle_likely", "background_unused"])
     encoded = encode_labels(labels)
     decoded = decode_labels(encoded)
@@ -170,18 +145,17 @@ def _():
 
 # ── Base model tests ──────────────────────────────────────────────────────────
 
-print("\n── Base Model ───────────────────────────────────────")
 
-@test("model.predict: cold-start returns idle_likely with 0.0 confidence")
-def _():
+def test_model_predict_cold_start_returns_idle_likely_with_0_0_confidence():
+    """model.predict: cold-start returns idle_likely with 0.0 confidence"""
     model = PowerLayerModel()
     label, conf = model.predict({"app_category": "browser"})
     assert label == "idle_likely"
     assert conf == 0.0
 
 
-@test("model.train: fits without errors on small dataset")
-def _():
+def test_model_train_fits_without_errors_on_small_dataset():
+    """model.train: fits without errors on small dataset"""
     df = _make_sample_df(90)
     model = PowerLayerModel()
     stats = model.train(df)
@@ -189,8 +163,8 @@ def _():
     assert model.is_ready
 
 
-@test("model.predict: returns valid label + confidence in (0,1]")
-def _():
+def test_model_predict_returns_valid_label_confidence_in_0_1():
+    """model.predict: returns valid label + confidence in (0,1]"""
     df = _make_sample_df(90)
     model = PowerLayerModel()
     model.train(df)
@@ -206,8 +180,8 @@ def _():
     assert 0.0 < conf <= 1.0, f"Bad confidence: {conf}"
 
 
-@test("model.predict_batch: shape matches input")
-def _():
+def test_model_predict_batch_shape_matches_input():
+    """model.predict_batch: shape matches input"""
     df = _make_sample_df(60)
     model = PowerLayerModel()
     model.train(df)
@@ -217,8 +191,8 @@ def _():
     assert all(l in LABEL_CLASSES for l in labels)
 
 
-@test("model.predict_batch: accuracy > 60% on clean training data")
-def _():
+def test_model_predict_batch_accuracy_gt_60_pct_on_clean_training_data():
+    """model.predict_batch: accuracy > 60% on clean training data"""
     df = _make_sample_df(150)
     model = PowerLayerModel()
     model.train(df)
@@ -227,8 +201,8 @@ def _():
     assert acc > 0.60, f"Accuracy too low: {acc:.2f}"
 
 
-@test("model.save / load: roundtrip prediction consistency")
-def _():
+def test_model_save_load_roundtrip_prediction_consistency(tmp_path):
+    """model.save / load: roundtrip prediction consistency"""
     df = _make_sample_df(90)
     model = PowerLayerModel()
     model.train(df)
@@ -241,21 +215,19 @@ def _():
     }
     label1, conf1 = model.predict(event)
 
-    with tempfile.NamedTemporaryFile(suffix=".joblib", delete=False) as f:
-        tmp = Path(f.name)
+    tmp = tmp_path / "model.joblib"
     model.save(tmp)
 
     model2 = PowerLayerModel()
     model2.load(tmp)
     label2, conf2 = model2.predict(event)
-    tmp.unlink(missing_ok=True)
 
     assert label1 == label2, f"Labels differ after reload: {label1} vs {label2}"
     assert abs(conf1 - conf2) < 1e-6
 
 
-@test("model.feature_importances: returns all feature names summing to ~1.0")
-def _():
+def test_model_feature_importances_returns_all_feature_names_summing_to_1_0():
+    """model.feature_importances: returns all feature names summing to ~1.0"""
     df = _make_sample_df(90)
     model = PowerLayerModel()
     model.train(df)
@@ -267,10 +239,11 @@ def _():
 
 # ── Correction layer tests ────────────────────────────────────────────────────
 
-print("\n── Correction Layer ─────────────────────────────────")
 
-def _make_correction_db() -> tuple[sqlite3.Connection, Path]:
-    tmp = Path(tempfile.mktemp(suffix=".db"))
+@pytest.fixture
+def correction_db(tmp_path):
+    """(conn, path) of a temp DB with the legacy user_corrections table."""
+    tmp = tmp_path / "corrections.db"
     conn = sqlite3.connect(str(tmp))
     conn.execute("""
         CREATE TABLE user_corrections (
@@ -281,62 +254,46 @@ def _make_correction_db() -> tuple[sqlite3.Connection, Path]:
         )
     """)
     conn.commit()
-    return conn, tmp
+    yield conn, tmp
+    conn.close()
 
 
-@test("correction_layer: no correction → passthrough")
-def _():
-    conn, tmp = _make_correction_db()
+def test_correction_layer_no_correction_to_passthrough(correction_db):
+    """correction_layer: no correction → passthrough"""
+    conn, tmp = correction_db
     cl = CorrectionLayer(tmp)
     label, conf = cl.apply("spotify", "active_needed", 0.82)
     assert label == "active_needed"
     assert abs(conf - 0.82) < 1e-6
-    conn.close(); tmp.unlink(missing_ok=True)
 
 
-@test("correction_layer: factor >1 protects active_needed apps")
-def _():
-    conn, tmp = _make_correction_db()
+def test_correction_layer_factor_gt_1_protects_active_needed_apps(correction_db):
+    """correction_layer: factor >1 protects active_needed apps"""
+    conn, tmp = correction_db
     cl = CorrectionLayer(tmp)
     cl.set_correction("spotify", 5.0, conn)
     # Model says background_unused with modest confidence;
     # factor=5.0 on active_needed should flip it.
     label, conf = cl.apply("spotify", "background_unused", 0.50)
     assert label == "active_needed", f"Expected active_needed, got {label}"
-    conn.close(); tmp.unlink(missing_ok=True)
 
 
-@test("correction_layer: factor <1 promotes throttling")
-def _():
-    conn, tmp = _make_correction_db()
+def test_correction_layer_factor_lt_1_promotes_throttling(correction_db):
+    """correction_layer: factor <1 promotes throttling"""
+    conn, tmp = correction_db
     cl = CorrectionLayer(tmp)
     cl.set_correction("updater", 0.01, conn)
     # Model said active_needed; correction should move it away
     label, conf = cl.apply("updater", "active_needed", 0.55)
     assert label != "active_needed", f"Expected throttled label, got {label}"
-    conn.close(); tmp.unlink(missing_ok=True)
 
 
-@test("correction_layer: DB roundtrip stores and reloads factor")
-def _():
-    conn, tmp = _make_correction_db()
+def test_correction_layer_db_roundtrip_stores_and_reloads_factor(correction_db):
+    """correction_layer: DB roundtrip stores and reloads factor"""
+    conn, tmp = correction_db
     cl = CorrectionLayer(tmp)
     cl.set_correction("code", 2.5, conn)
     # Force cache expiry
     cl._loaded_at = 0.0
     factor = cl.get_factor("code")
     assert abs(factor - 2.5) < 1e-6
-    conn.close(); tmp.unlink(missing_ok=True)
-
-
-# ── Summary ───────────────────────────────────────────────────────────────────
-
-passed = sum(1 for _, ok, _ in _results if ok)
-failed = sum(1 for _, ok, _ in _results if not ok)
-
-print(f"\n{'═'*43}")
-print(f"  Results: {passed} passed, {failed} failed")
-print(f"{'═'*43}\n")
-
-if failed:
-    sys.exit(1)

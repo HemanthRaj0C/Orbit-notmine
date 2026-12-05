@@ -10,15 +10,12 @@ Tests verify argument parsing, command routing, and output correctness.
 from __future__ import annotations
 
 import sqlite3
-import sys
-import tempfile
 import time
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(_ROOT))
+import pytest
 
 from cli import build_parser, main
 from cli.commands import cmd_status, cmd_explain, cmd_override, cmd_report
@@ -100,65 +97,50 @@ def _make_db(tmp_dir: str) -> Path:
     return db_path
 
 
-# ── Test runner ───────────────────────────────────────────────────────────────
-
-_results: list[tuple[str, bool, str]] = []
-
-
-def test(name: str):
-    def decorator(fn):
-        try:
-            fn()
-            _results.append((name, True, ""))
-            print(f"  ✓ {name}")
-        except Exception as exc:
-            _results.append((name, False, str(exc)))
-            print(f"  ✗ {name}")
-            print(f"      {exc}")
-        return fn
-    return decorator
+@pytest.fixture
+def sample_db(tmp_path) -> Path:
+    """Minimal CLI test database with sample events and decisions."""
+    return _make_db(str(tmp_path))
 
 
 # ── Display tests ─────────────────────────────────────────────────────────────
 
-print("\n── Display Helpers ──────────────────────────────────")
 
-
-@test("bar: full value returns all filled chars")
-def _():
+def test_bar_full_value_returns_all_filled_chars():
+    """bar: full value returns all filled chars"""
     b = bar(1.0, width=10)
     assert "█" * 10 in b
 
 
-@test("bar: zero value returns all empty chars")
-def _():
+def test_bar_zero_value_returns_all_empty_chars():
+    """bar: zero value returns all empty chars"""
     b = bar(0.0, width=10)
     assert "░" * 10 in b
 
 
-@test("bar: 50% value returns half filled")
-def _():
+def test_bar_50_pct_value_returns_half_filled():
+    """bar: 50% value returns half filled"""
     b = bar(0.5, width=10)
     # Has both filled and empty parts
     assert "█" in b and "░" in b
 
 
-@test("fmt_age: recent timestamp returns seconds")
-def _():
+def test_fmt_age_recent_timestamp_returns_seconds():
+    """fmt_age: recent timestamp returns seconds"""
     ts = int(time.time()) - 30
     result = fmt_age(ts)
     assert "s ago" in result
 
 
-@test("fmt_age: old timestamp returns hours")
-def _():
+def test_fmt_age_old_timestamp_returns_hours():
+    """fmt_age: old timestamp returns hours"""
     ts = int(time.time()) - 7200
     result = fmt_age(ts)
     assert "h ago" in result
 
 
-@test("fmt_time: returns HH:MM:SS format")
-def _():
+def test_fmt_time_returns_hh_mm_ss_format():
+    """fmt_time: returns HH:MM:SS format"""
     ts = int(time.time())
     result = fmt_time(ts)
     parts = result.split(":")
@@ -167,27 +149,25 @@ def _():
 
 # ── Parser tests ──────────────────────────────────────────────────────────────
 
-print("\n── Argument Parser ──────────────────────────────────")
 
-
-@test("parser: status command is parsed correctly")
-def _():
+def test_parser_status_command_is_parsed_correctly():
+    """parser: status command is parsed correctly"""
     parser = build_parser()
     args = parser.parse_args(["status"])
     assert args.command == "status"
     assert args.limit == 15
 
 
-@test("parser: explain requires an app name")
-def _():
+def test_parser_explain_requires_an_app_name():
+    """parser: explain requires an app name"""
     parser = build_parser()
     args = parser.parse_args(["explain", "dropbox"])
     assert args.command == "explain"
     assert args.app == "dropbox"
 
 
-@test("parser: override --always-allow sets mode correctly")
-def _():
+def test_parser_override_always_allow_sets_mode_correctly():
+    """parser: override --always-allow sets mode correctly"""
     parser = build_parser()
     args = parser.parse_args(["override", "spotify", "--always-allow"])
     assert args.command == "override"
@@ -195,37 +175,37 @@ def _():
     assert args.mode == "always-allow"
 
 
-@test("parser: override --always-throttle sets mode correctly")
-def _():
+def test_parser_override_always_throttle_sets_mode_correctly():
+    """parser: override --always-throttle sets mode correctly"""
     parser = build_parser()
     args = parser.parse_args(["override", "updater", "--always-throttle"])
     assert args.mode == "always-throttle"
 
 
-@test("parser: override --reset sets mode correctly")
-def _():
+def test_parser_override_reset_sets_mode_correctly():
+    """parser: override --reset sets mode correctly"""
     parser = build_parser()
     args = parser.parse_args(["override", "dropbox", "--reset"])
     assert args.mode == "reset"
 
 
-@test("parser: report --hours is parsed correctly")
-def _():
+def test_parser_report_hours_is_parsed_correctly():
+    """parser: report --hours is parsed correctly"""
     parser = build_parser()
     args = parser.parse_args(["report", "--hours", "48"])
     assert args.command == "report"
     assert args.hours == 48
 
 
-@test("parser: --db flag changes db path")
-def _():
+def test_parser_db_flag_changes_db_path():
+    """parser: --db flag changes db path"""
     parser = build_parser()
     args = parser.parse_args(["--db", "/tmp/test.db", "status"])
     assert str(args.db) == "/tmp/test.db"
 
 
-@test("parser: override requires exactly one mode flag")
-def _():
+def test_parser_override_requires_exactly_one_mode_flag():
+    """parser: override requires exactly one mode flag"""
     parser = build_parser()
     raised = False
     try:
@@ -237,151 +217,123 @@ def _():
 
 # ── Command tests ─────────────────────────────────────────────────────────────
 
-print("\n── Commands ─────────────────────────────────────────")
+
+def test_cmd_status_runs_without_error_on_sample_db(sample_db):
+    """cmd_status: runs without error on sample DB"""
+    db = sample_db
+    out = StringIO()
+    with patch("sys.stdout", out):
+        cmd_status(db, limit=5)
+    output = out.getvalue()
+    assert "PowerLayer" in output or len(output) > 0
 
 
-@test("cmd_status: runs without error on sample DB")
-def _():
-    with tempfile.TemporaryDirectory() as tmp:
-        db = _make_db(tmp)
-        out = StringIO()
-        with patch("sys.stdout", out):
-            cmd_status(db, limit=5)
-        output = out.getvalue()
-        assert "PowerLayer" in output or len(output) > 0
+def test_cmd_explain_shows_decisions_for_known_app(sample_db):
+    """cmd_explain: shows decisions for known app"""
+    db = sample_db
+    out = StringIO()
+    with patch("sys.stdout", out):
+        cmd_explain(db, "dropbox", limit=5)
+    output = out.getvalue()
+    assert "dropbox" in output.lower() or "Explain" in output
 
 
-@test("cmd_explain: shows decisions for known app")
-def _():
-    with tempfile.TemporaryDirectory() as tmp:
-        db = _make_db(tmp)
-        out = StringIO()
-        with patch("sys.stdout", out):
-            cmd_explain(db, "dropbox", limit=5)
-        output = out.getvalue()
-        assert "dropbox" in output.lower() or "Explain" in output
+def test_cmd_explain_graceful_output_for_unknown_app(sample_db):
+    """cmd_explain: graceful output for unknown app"""
+    db = sample_db
+    out = StringIO()
+    with patch("sys.stdout", out):
+        cmd_explain(db, "nonexistent_app_xyz", limit=5)
+    output = out.getvalue()
+    assert "No decisions found" in output or "nonexistent" in output.lower()
 
 
-@test("cmd_explain: graceful output for unknown app")
-def _():
-    with tempfile.TemporaryDirectory() as tmp:
-        db = _make_db(tmp)
-        out = StringIO()
-        with patch("sys.stdout", out):
-            cmd_explain(db, "nonexistent_app_xyz", limit=5)
-        output = out.getvalue()
-        assert "No decisions found" in output or "nonexistent" in output.lower()
+def test_cmd_override_always_allow_writes_factor_to_db(sample_db):
+    """cmd_override: always-allow writes factor to DB"""
+    db = sample_db
+    cmd_override(db, "spotify", "always-allow")
+    conn = sqlite3.connect(str(db))
+    row = conn.execute(
+        "SELECT correction_factor FROM user_corrections WHERE app_name='spotify'"
+    ).fetchone()
+    conn.close()
+    assert row is not None, "Override row not found"
+    assert row[0] == 3.0, f"Expected factor=3.0, got {row[0]}"
 
 
-@test("cmd_override: always-allow writes factor to DB")
-def _():
-    with tempfile.TemporaryDirectory() as tmp:
-        db = _make_db(tmp)
-        cmd_override(db, "spotify", "always-allow")
-        conn = sqlite3.connect(str(db))
-        row = conn.execute(
-            "SELECT correction_factor FROM user_corrections WHERE app_name='spotify'"
-        ).fetchone()
-        conn.close()
-        assert row is not None, "Override row not found"
-        assert row[0] == 3.0, f"Expected factor=3.0, got {row[0]}"
+def test_cmd_override_always_throttle_writes_low_factor_to_db(sample_db):
+    """cmd_override: always-throttle writes low factor to DB"""
+    db = sample_db
+    cmd_override(db, "updater", "always-throttle")
+    conn = sqlite3.connect(str(db))
+    row = conn.execute(
+        "SELECT correction_factor FROM user_corrections WHERE app_name='updater'"
+    ).fetchone()
+    conn.close()
+    assert row is not None
+    assert row[0] == 0.1, f"Expected factor=0.1, got {row[0]}"
 
 
-@test("cmd_override: always-throttle writes low factor to DB")
-def _():
-    with tempfile.TemporaryDirectory() as tmp:
-        db = _make_db(tmp)
-        cmd_override(db, "updater", "always-throttle")
-        conn = sqlite3.connect(str(db))
-        row = conn.execute(
-            "SELECT correction_factor FROM user_corrections WHERE app_name='updater'"
-        ).fetchone()
-        conn.close()
-        assert row is not None
-        assert row[0] == 0.1, f"Expected factor=0.1, got {row[0]}"
+def test_cmd_override_reset_writes_factor_1_0(sample_db):
+    """cmd_override: reset writes factor=1.0"""
+    db = sample_db
+    # First set, then reset
+    cmd_override(db, "dropbox", "always-allow")
+    cmd_override(db, "dropbox", "reset")
+    conn = sqlite3.connect(str(db))
+    row = conn.execute(
+        "SELECT correction_factor FROM user_corrections WHERE app_name='dropbox'"
+    ).fetchone()
+    conn.close()
+    assert row[0] == 1.0, f"Expected 1.0 after reset, got {row[0]}"
 
 
-@test("cmd_override: reset writes factor=1.0")
-def _():
-    with tempfile.TemporaryDirectory() as tmp:
-        db = _make_db(tmp)
-        # First set, then reset
-        cmd_override(db, "dropbox", "always-allow")
-        cmd_override(db, "dropbox", "reset")
-        conn = sqlite3.connect(str(db))
-        row = conn.execute(
-            "SELECT correction_factor FROM user_corrections WHERE app_name='dropbox'"
-        ).fetchone()
-        conn.close()
-        assert row[0] == 1.0, f"Expected 1.0 after reset, got {row[0]}"
+def test_cmd_override_invalid_mode_exits_cleanly(sample_db):
+    """cmd_override: invalid mode exits cleanly"""
+    db = sample_db
+    exited = False
+    try:
+        cmd_override(db, "app", "invalid-mode")
+    except SystemExit:
+        exited = True
+    assert exited, "Expected SystemExit for invalid mode"
 
 
-@test("cmd_override: invalid mode exits cleanly")
-def _():
-    with tempfile.TemporaryDirectory() as tmp:
-        db = _make_db(tmp)
-        exited = False
-        try:
-            cmd_override(db, "app", "invalid-mode")
-        except SystemExit:
-            exited = True
-        assert exited, "Expected SystemExit for invalid mode"
+def test_cmd_report_runs_without_error_on_sample_db(sample_db):
+    """cmd_report: runs without error on sample DB"""
+    db = sample_db
+    out = StringIO()
+    with patch("sys.stdout", out):
+        cmd_report(db, hours=24)
+    output = out.getvalue()
+    assert len(output) > 0
 
 
-@test("cmd_report: runs without error on sample DB")
-def _():
-    with tempfile.TemporaryDirectory() as tmp:
-        db = _make_db(tmp)
-        out = StringIO()
-        with patch("sys.stdout", out):
-            cmd_report(db, hours=24)
-        output = out.getvalue()
-        assert len(output) > 0
-
-
-@test("cmd_report: shows override section when correction exists")
-def _():
-    with tempfile.TemporaryDirectory() as tmp:
-        db = _make_db(tmp)
-        cmd_override(db, "spotify", "always-allow")
-        out = StringIO()
-        with patch("sys.stdout", out):
-            cmd_report(db, hours=24)
-        output = out.getvalue()
-        assert "spotify" in output.lower() or "Override" in output
+def test_cmd_report_shows_override_section_when_correction_exists(sample_db):
+    """cmd_report: shows override section when correction exists"""
+    db = sample_db
+    cmd_override(db, "spotify", "always-allow")
+    out = StringIO()
+    with patch("sys.stdout", out):
+        cmd_report(db, hours=24)
+    output = out.getvalue()
+    assert "spotify" in output.lower() or "Override" in output
 
 
 # ── End-to-end main() test ────────────────────────────────────────────────────
 
-print("\n── End-to-End ───────────────────────────────────────")
+
+def test_main_override_command_runs_via_entry_point(sample_db):
+    """main(): override command runs via entry point"""
+    db = sample_db
+    out = StringIO()
+    with patch("sys.stdout", out):
+        main(["--db", str(db), "override", "testapp", "--always-allow"])
 
 
-@test("main(): override command runs via entry point")
-def _():
-    with tempfile.TemporaryDirectory() as tmp:
-        db = _make_db(tmp)
-        out = StringIO()
-        with patch("sys.stdout", out):
-            main(["--db", str(db), "override", "testapp", "--always-allow"])
-
-
-@test("main(): report command runs via entry point")
-def _():
-    with tempfile.TemporaryDirectory() as tmp:
-        db = _make_db(tmp)
-        out = StringIO()
-        with patch("sys.stdout", out):
-            main(["--db", str(db), "report", "--hours", "1"])
-
-
-# ── Summary ───────────────────────────────────────────────────────────────────
-
-passed = sum(1 for _, ok, _ in _results if ok)
-failed = sum(1 for _, ok, _ in _results if not ok)
-
-print(f"\n{'═'*43}")
-print(f"  Results: {passed} passed, {failed} failed")
-print(f"{'═'*43}\n")
-
-if failed:
-    sys.exit(1)
+def test_main_report_command_runs_via_entry_point(sample_db):
+    """main(): report command runs via entry point"""
+    db = sample_db
+    out = StringIO()
+    with patch("sys.stdout", out):
+        main(["--db", str(db), "report", "--hours", "1"])

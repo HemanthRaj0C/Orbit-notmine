@@ -4,19 +4,12 @@ tests/test_storage.py
 Acceptance tests for storage/db.py and storage/aggregator.py.
 
 Run with:  python -m pytest tests/test_storage.py -v
-Or simply: python tests/test_storage.py
 """
 
 from __future__ import annotations
 
-import sys
 import time
-import sqlite3
-import tempfile
 from pathlib import Path
-
-# Make powerlayer importable from project root
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from storage.db import get_connection, BatchedWriter, get_recent, get_app_history, log_action
 from storage import aggregator
@@ -25,15 +18,6 @@ from storage import aggregator
 # ─────────────────────────────────────────────────────────────────────────────
 # Helpers
 # ─────────────────────────────────────────────────────────────────────────────
-
-def fresh_db() -> sqlite3.Connection:
-    """Return an in-memory (`:memory:`) connection with the full schema applied."""
-    # We need a temp file because :memory: doesn't support WAL mode with
-    # check_same_thread=False on all SQLite builds.
-    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-    tmp.close()
-    conn = get_connection(tmp.name)
-    return conn
 
 
 def make_row(app: str, ts: int | None = None, cpu: float = 5.0) -> dict:
@@ -52,9 +36,9 @@ def make_row(app: str, ts: int | None = None, cpu: float = 5.0) -> dict:
 # Test: BatchedWriter flush behaviour
 # ─────────────────────────────────────────────────────────────────────────────
 
-def test_batched_writer_single_flush():
+def test_batched_writer_single_flush(db_conn):
     """1000 buffered events should insert in one transaction well under 100ms."""
-    conn = fresh_db()
+    conn = db_conn
     writer = BatchedWriter(conn, flush_interval=999, batch_size=999_999)
 
     N = 1000
@@ -73,9 +57,9 @@ def test_batched_writer_single_flush():
     conn.close()
 
 
-def test_batched_writer_auto_flush_on_size():
+def test_batched_writer_auto_flush_on_size(db_conn):
     """Writer should auto-flush when buffer hits batch_size."""
-    conn = fresh_db()
+    conn = db_conn
     writer = BatchedWriter(conn, flush_interval=9999, batch_size=10)
 
     for i in range(10):
@@ -89,9 +73,9 @@ def test_batched_writer_auto_flush_on_size():
     conn.close()
 
 
-def test_batched_writer_defaults():
+def test_batched_writer_defaults(db_conn):
     """add() should not crash on rows with missing optional fields."""
-    conn = fresh_db()
+    conn = db_conn
     writer = BatchedWriter(conn)
     writer.add({"app_name": "minimal_app", "event_type": "idle"})
     writer.flush()
@@ -105,8 +89,8 @@ def test_batched_writer_defaults():
 # Test: get_recent and get_app_history
 # ─────────────────────────────────────────────────────────────────────────────
 
-def test_get_recent():
-    conn = fresh_db()
+def test_get_recent(db_conn):
+    conn = db_conn
     now = int(time.time())
     writer = BatchedWriter(conn, flush_interval=9999, batch_size=9999)
 
@@ -123,8 +107,8 @@ def test_get_recent():
     conn.close()
 
 
-def test_get_app_history():
-    conn = fresh_db()
+def test_get_app_history(db_conn):
+    conn = db_conn
     # Insert a fake hourly aggregate row directly
     conn.execute(
         """INSERT INTO events_hourly
@@ -145,9 +129,9 @@ def test_get_app_history():
 # Test: Aggregator
 # ─────────────────────────────────────────────────────────────────────────────
 
-def test_aggregator_moves_old_rows():
+def test_aggregator_moves_old_rows(db_conn):
     """Rows older than retention_hours must be moved to events_hourly and deleted."""
-    conn = fresh_db()
+    conn = db_conn
     now = int(time.time())
 
     writer = BatchedWriter(conn, flush_interval=9999, batch_size=9999)
@@ -178,9 +162,9 @@ def test_aggregator_moves_old_rows():
     conn.close()
 
 
-def test_aggregator_idempotent():
+def test_aggregator_idempotent(db_conn):
     """Running aggregator twice on the same data should not double-count."""
-    conn = fresh_db()
+    conn = db_conn
     now = int(time.time())
     # Pin all rows to the exact same timestamp so they land in ONE hour bucket.
     old_ts = now - 55 * 3600
@@ -207,9 +191,9 @@ def test_aggregator_idempotent():
     conn.close()
 
 
-def test_aggregator_weighted_merge():
+def test_aggregator_weighted_merge(db_conn):
     """Re-running after partial aggregation should correctly merge bucket counts."""
-    conn = fresh_db()
+    conn = db_conn
     now = int(time.time())
     # Pin all raw rows to the same second inside the target hour bucket.
     old_ts = now - 55 * 3600
@@ -248,8 +232,8 @@ def test_aggregator_weighted_merge():
 # Test: log_action
 # ─────────────────────────────────────────────────────────────────────────────
 
-def test_log_action():
-    conn = fresh_db()
+def test_log_action(db_conn):
+    conn = db_conn
     log_action(
         conn,
         app_name="dropbox",
@@ -267,45 +251,3 @@ def test_log_action():
     # action_taken is column index 6 (0-indexed: id, timestamp, app_name, pid, predicted_label, confidence, action_taken, ...)
     print(f"  ✓ log_action() inserts correctly → action_taken='{row[6]}'")
     conn.close()
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Runner
-# ─────────────────────────────────────────────────────────────────────────────
-
-if __name__ == "__main__":
-    tests = [
-        test_batched_writer_single_flush,
-        test_batched_writer_auto_flush_on_size,
-        test_batched_writer_defaults,
-        test_get_recent,
-        test_get_app_history,
-        test_aggregator_moves_old_rows,
-        test_aggregator_idempotent,
-        test_aggregator_weighted_merge,
-        test_log_action,
-    ]
-
-    print("\n═══════════════════════════════════════")
-    print("  PowerLayer — Storage Tests")
-    print("═══════════════════════════════════════\n")
-
-    passed = 0
-    failed = 0
-    for test in tests:
-        name = test.__name__
-        print(f"▶ {name}")
-        try:
-            test()
-            passed += 1
-        except Exception as exc:
-            print(f"  ✗ FAILED: {exc}")
-            import traceback
-            traceback.print_exc()
-            failed += 1
-        print()
-
-    print("═══════════════════════════════════════")
-    print(f"  Results: {passed} passed, {failed} failed")
-    print("═══════════════════════════════════════\n")
-    sys.exit(0 if failed == 0 else 1)
