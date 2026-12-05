@@ -237,7 +237,7 @@ case "$COMMAND" in
     test)
         if ! "$PYTHON" -c "import pytest" 2>/dev/null; then
             info "pytest not found in the venv — installing dev requirements (requirements-dev.txt)..."
-            "$PYTHON" -m pip install -q -r "$PROJECT_ROOT/requirements-dev.txt" \
+            "$PYTHON" -m pip install -q --disable-pip-version-check -r "$PROJECT_ROOT/requirements-dev.txt" \
                 || err "Could not install requirements-dev.txt into the venv."
         fi
         info "Running Orbit test suite (pytest)..."
