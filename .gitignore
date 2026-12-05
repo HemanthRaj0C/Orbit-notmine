@@ -32,3 +32,10 @@ model/base_model.joblib
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Test / coverage artifacts
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
