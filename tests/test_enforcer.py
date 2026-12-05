@@ -376,3 +376,15 @@ def test_facade_release_all_releases_everything_status_has_capabilities(facade):
     assert enf.throttled_keys() == []
     st = enf.status()
     assert st["capabilities"]["cpu"] == "systemd-user-units"
+
+
+# ── Live systemd user manager (read-only) ─────────────────────────────────────
+
+@pytest.mark.systemd_user
+def test_live_systemd_user_manager_is_reachable_and_readable():
+    """real `systemctl --user`: available() is True and unit properties parse (read-only)"""
+    from enforcer import systemd_scope
+    if not systemd_scope.available():
+        pytest.skip("no systemd user session reachable")
+    props = systemd_scope.get_properties("app.slice")
+    assert set(props) == {"CPUWeight", "IOWeight"}, props
