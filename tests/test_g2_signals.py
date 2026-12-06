@@ -469,9 +469,9 @@ class FocusHarness:
         self._patches = [
             patch.dict(os.environ, {"ORBIT_RUNTIME_DIR": str(tmp_path)}),
             patch("core.daemon.read_state", return_value={}),
-            patch("core.daemon.audio_pids", return_value=set()),
+            patch("collector.media.audio_pids", return_value=set()),
             patch("core.daemon.group_apps", side_effect=self._group),
-            patch("core.daemon.read_battery",
+            patch("collector.battery.read_battery",
                   return_value=BatteryReading(66.0, 30.0, 8.0, "Discharging", False)),
             patch("core.daemon.OrbitDaemon._snapshot", side_effect=self._procs, autospec=True),
             patch("time.time", side_effect=self.clock),

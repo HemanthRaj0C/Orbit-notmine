@@ -295,10 +295,10 @@ class Harness:
         self._patches = [
             patch.dict(os.environ, {"ORBIT_RUNTIME_DIR": str(tmp_path)}),
             patch("core.daemon.read_state", side_effect=lambda *a, **k: dict(self.state)),
-            patch("core.daemon.audio_pids", side_effect=lambda *a, **k: {
+            patch("collector.media.audio_pids", side_effect=lambda *a, **k: {
                 100 for k_, a_ in self.apps.items() if a_["audio"]}),
             patch("core.daemon.group_apps", side_effect=self._group),
-            patch("core.daemon.read_battery",
+            patch("collector.battery.read_battery",
                   return_value=BatteryReading(66.0, 30.0, 8.0, "Discharging", False)),
         ]
         self.closed = False

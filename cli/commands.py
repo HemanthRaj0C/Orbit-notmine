@@ -136,6 +136,8 @@ def cmd_status(db_path: Path, limit: int = 20) -> None:
         if alive and health.get("config_error"):
             kv("config", red(health["config_error"]))
 
+    capabilities_section(health)
+
     # ── Recent events ─────────────────────────────────────────────────────────
     section("Recent Collector Events")
     now_ts  = int(time.time())
@@ -763,6 +765,44 @@ def pressure_line(root: Path | None = None) -> str:
             f"io {_pct(psi['psi_io_some_avg10'])}  " + dim("(some, avg10)"))
 
 
+def platform_capabilities(health: dict | None) -> Any:
+    """This machine's Capabilities, from the daemon's last heartbeat (None = none yet)."""
+    from orbit_platform import get_platform
+    return get_platform().capabilities(
+        (health or {}).get("capabilities") or None,
+        battery_pct=(health or {}).get("battery_pct"))
+
+
+def capability_lines(caps: Any) -> list[str]:
+    """Compact ✓/✗ lines: every supported capability on one line, then one line per ✗ with its reason."""
+    items = list(caps.items())
+    lines = []
+    ok = [n for n, supported, _ in items if supported]
+    row: list[str] = []
+    for n in ok:                         # wrap the ✓ row to the terminal width
+        if row and len("  " + "  ".join(f"✓ {x}" for x in row + [n])) > terminal_width():
+            lines.append("  " + "  ".join(f"{green('✓')} {x}" for x in row))
+            row = []
+        row.append(n)
+    if row:
+        lines.append("  " + "  ".join(f"{green('✓')} {x}" for x in row))
+    missing = [(n, why) for n, supported, why in items if not supported]
+    width = max((len(n) for n, _ in missing), default=0)
+    lines += [f"  {red('✗')} {n:<{width}}  {dim(why)}" for n, why in missing]
+    return lines
+
+
+def capabilities_section(health: dict | None) -> None:
+    section("Capabilities")
+    try:
+        caps = platform_capabilities(health)
+    except Exception as exc:          # e.g. a platform without an implementation yet
+        print(dim(f"  (unavailable: {exc})"))
+        return
+    for line in capability_lines(caps):
+        print(line)
+
+
 def restricted_units(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
     """
     (unit, app, mode) of every unit restricted right now: live restrictions
@@ -857,10 +897,13 @@ def cmd_context(db_path: Path, probe: Any = None) -> None:
     print_context(ctx, note)
 
     if not db_path.exists():
+        capabilities_section(None)
         print(dim(f"\n  (no database at {db_path}: no logged samples or restrictions)\n"))
         return
     conn = _open_db(db_path)
     try:
+        capabilities_section(daemon_health(conn))
+
         section("Last logged sample (context_samples, ≤ 1 per minute)")
         try:
             row = conn.execute("SELECT ts, idle_s, fg_app, session_locked, COUNT(*) OVER () "

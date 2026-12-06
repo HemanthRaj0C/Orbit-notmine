@@ -24,6 +24,11 @@ VARIANT:
 
 Confidence thresholds are lowered (0.60 / 0.65) in the replay config so the
 replay actually reaches throttle and release transitions.
+
+Trees with the platform layer (orbit_platform/, G3+) are faked one level down,
+at the collector functions and classes the Linux adapters delegate to, so the
+replay goes through get_platform() → adapters → (fake) collectors. Older trees
+are faked on core.daemon's own names, as before.
 """
 
 from __future__ import annotations
@@ -35,7 +40,11 @@ import sys
 def compare(a_path: str, b_path: str) -> int:
     a, b = json.load(open(a_path)), json.load(open(b_path))
     bad = 0
-    for key in ("decisions", "states", "action_log", "restriction_events"):
+    keys = ["decisions", "states", "action_log", "restriction_events"]
+    # Row dumps of the observation tables (newer dumps only). context_samples
+    # without the PSI / network columns: those are read live from /sys.
+    keys += [k for k in ("focus_events", "context_samples") if k in a and k in b]
+    for key in keys:
         xa, xb = a[key], b[key]
         diff = sum(1 for x, y in zip(xa, xb) if x != y) + abs(len(xa) - len(xb))
         bad += diff
@@ -45,6 +54,9 @@ def compare(a_path: str, b_path: str) -> int:
 
 
 def main() -> int:
+    if sys.argv[1:2] in (["-h"], ["--help"]) or len(sys.argv) < 2:
+        print(__doc__)
+        return 0
     if sys.argv[1:2] == ["--compare"]:
         return compare(sys.argv[2], sys.argv[3])
 
@@ -185,20 +197,36 @@ def main() -> int:
         p.start()
     import core.daemon as D
     from core.config import ConfigWatcher
-    for p in [
+    probe = Probe()
+    platform_layer = (Path(code_root) / "orbit_platform" / "__init__.py").exists()
+    common = [
         patch.object(D, "datetime", FakeDT),
         patch.object(D, "_boottime", new=lambda: clock["t"] - base + 1000.0),
         patch.object(D, "read_state", new=lambda *a, **k: {}),
-        patch.object(D, "read_battery", new=lambda *a, **k: state["bat"]),
-        patch.object(D, "audio_pids", new=lambda *a, **k: set(state["audio"])),
-        patch.object(D.OrbitDaemon, "_snapshot", new=lambda self: list(state["procs"])),
-    ]:
+    ]
+    if platform_layer:
+        from orbit_platform.linux.processes import LinuxProcessSource
+        fakes = [
+            patch("collector.battery.read_battery", new=lambda *a, **k: state["bat"]),
+            patch("collector.media.audio_pids", new=lambda *a, **k: set(state["audio"])),
+            patch.object(LinuxProcessSource, "snapshot", new=lambda self: list(state["procs"])),
+            patch("collector.desktop.DesktopProbe", new=lambda *a, **k: probe),
+        ]
+    else:
+        fakes = [
+            patch.object(D, "read_battery", new=lambda *a, **k: state["bat"]),
+            patch.object(D, "audio_pids", new=lambda *a, **k: set(state["audio"])),
+            patch.object(D.OrbitDaemon, "_snapshot", new=lambda self: list(state["procs"])),
+        ]
+    for p in common + fakes:
         p.start()
 
-    probe = Probe()
-
-    daemon = D.OrbitDaemon(db, cli_shadow=not live, probe=probe,
-                           config_watcher=ConfigWatcher(cfg_path, strict=True))
+    kwargs = {} if platform_layer else {"probe": probe}
+    daemon = D.OrbitDaemon(db, cli_shadow=not live,
+                           config_watcher=ConfigWatcher(cfg_path, strict=True), **kwargs)
+    if platform_layer:
+        assert daemon.probe is probe and type(daemon.procs) is LinuxProcessSource, \
+            "replay did not go through the platform layer"
     # The forest was trained with n_jobs=-1; its per-predict thread pool waits on
     # time.monotonic, which is frozen here. One job gives identical predictions.
     clf = getattr(daemon.model, "_clf", None)
@@ -239,16 +267,20 @@ def main() -> int:
     restr = [list(r) for r in c.execute(
         "SELECT app_name, app_key, unit, applied_at, released_at, release_reason, regret, shadow "
         "FROM restriction_events ORDER BY id")]
-    obs = {}
-    for t in ("focus_events", "context_samples"):
+    obs, obs_rows = {}, {}
+    for t, cols in (("focus_events", "app_name, app_key, pid, started_at, ended_at, fullscreen, source"),
+                    ("context_samples", "ts, on_ac, battery_pct, power_w, idle_s, fg_app, fullscreen, "
+                                        "audio_pids, hour_of_week, session_locked")):
         try:
             obs[t] = c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            obs_rows[t] = [list(r) for r in c.execute(f"SELECT {cols} FROM {t} ORDER BY id")]
         except sqlite3.Error:
             obs[t] = None
+            obs_rows[t] = []
     c.close()
     json.dump({"cycles": len(order), "decisions": trace, "states": states,
                "action_log": action_log, "restriction_events": restr,
-               "observation_rows": obs, "cpu_s": cpu_s}, open(out_json, "w"))
+               "observation_rows": obs, **obs_rows, "cpu_s": cpu_s}, open(out_json, "w"))
     acts = {a: sum(1 for d in trace if d[2] == a) for a in ("allow", "throttle", "skip")}
     print(f"{variant}: {len(order)} cycles, {len(trace)} decisions {acts}, "
           f"{sum(1 for s in states if s[1] or s[2])} cycles with a throttled app, "

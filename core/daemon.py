@@ -29,7 +29,6 @@ Safety properties:
 from __future__ import annotations
 
 import collections
-import fcntl
 import json
 import logging
 import logging.handlers
@@ -44,29 +43,28 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import psutil
-
-from collector.appid import App, ProcInfo, app_of_pid, group_apps, read_cgroup
-from collector.battery import BatteryReading, find_batteries, read_battery
-from collector.desktop import DesktopProbe, Foreground
-from collector.media import audio_pids
+from collector.appid import App, ProcInfo, app_of_pid, group_apps
 from context import Context, ContextLog, FocusTarget, FocusTracker, build_context, session_locked
 from core.config import ConfigWatcher
 from core.paths import DAEMON_PID, MODEL_PATH, PROJECT_ROOT, RUNTIME_DIR, resolve
 from core.state import effective_shadow, read_state
-from enforcer import Enforcer, Target
 from enforcer.audit import PowerSnapshot, release_reason_for
 from model.correction_layer import CorrectionLayer
+from orbit_platform import Platform, Target, get_platform
 from policy.engine import Decision, PolicyEngine
 from policy.state_machine import ThrottleStateMachine
 from storage import aggregator
 from storage.db import get_connection, transaction
 
+if TYPE_CHECKING:                      # OS-specific types: annotations only
+    from collector.battery import BatteryReading
+    from collector.desktop import Foreground
+    from orbit_platform.base import SingleInstance
+
 logger = logging.getLogger("orbit.daemon")
 
-_PSUTIL_ATTRS = ["pid", "ppid", "name", "uids", "cpu_percent", "io_counters"]
 _MAX_FG_SECONDS = 172_800.0        # cap time-since-foreground at 48 h
 _IO_BURST_BYTES = 64 * 1024         # ≥64 KiB of disk I/O in a cycle counts as a burst
 _IO_LONG_ALPHA = 0.02               # long-term EMA weight (~50 cycles)
@@ -159,36 +157,15 @@ def in_active_hours(hour: int, window: list[int]) -> bool:
     return hour >= start or hour < end          # wraps midnight, e.g. [22, 6]
 
 
-class InstanceLock:
-    """flock-based single-instance guard; also writes our PID for tools."""
+def InstanceLock(pid_path: Path = DAEMON_PID) -> SingleInstance:      # noqa: N802 (was a class)
+    """The platform's single-instance guard (flock on Linux); also writes our PID."""
+    return get_platform().new_instance_lock(pid_path)
 
-    def __init__(self, pid_path: Path = DAEMON_PID) -> None:
-        self.pid_path = pid_path
-        self.lock_path = pid_path.with_suffix(".lock")
-        self._fd: int | None = None
 
-    def acquire(self) -> bool:
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o644)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            return False
-        self._fd = fd
-        self.pid_path.write_text(f"{os.getpid()}\n")
-        return True
-
-    def release(self) -> None:
-        if self._fd is not None:
-            try:
-                if self.pid_path.read_text().strip() == str(os.getpid()):
-                    self.pid_path.unlink()
-            except OSError:
-                pass
-            fcntl.flock(self._fd, fcntl.LOCK_UN)
-            os.close(self._fd)
-            self._fd = None
+def stop_signals() -> list[signal.Signals]:
+    """Signals that stop the daemon cleanly: SIGHUP only where it exists, SIGBREAK on Windows."""
+    names = ("SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK")
+    return [getattr(signal, n) for n in names if hasattr(signal, n)]
 
 
 def setup_logging(cfg: dict[str, Any], verbose: bool = False) -> None:
@@ -218,7 +195,8 @@ class OrbitDaemon:
     def __init__(self, db_path: Path, *, cli_shadow: bool | None = None,
                  interval: int | None = None, verbose: bool = False,
                  config_watcher: ConfigWatcher | None = None,
-                 model: Any = None, probe: DesktopProbe | None = None) -> None:
+                 model: Any = None, probe: Any = None,
+                 platform: Platform | None = None) -> None:
         self.watcher = config_watcher or ConfigWatcher()
         self.cfg = self.watcher.config
         self.db_path = db_path
@@ -226,6 +204,8 @@ class OrbitDaemon:
         self.interval_override = interval
         self.verbose = verbose
         self.stop_event = threading.Event()
+        # Everything OS-specific (collectors, enforcer, lock) comes from here.
+        self.platform = platform or get_platform()
 
         self.conn = get_connection(db_path)
         if model is None:
@@ -242,15 +222,17 @@ class OrbitDaemon:
         # Shadow mode: the same hysteresis on the same votes, only to record the
         # restrictions live mode WOULD have applied (audit rows, shadow=1).
         self.shadow_sm = ThrottleStateMachine(pcfg["throttle_votes"], pcfg["release_votes"])
-        self.enforcer = Enforcer(self.cfg, self.conn)
+        self.enforcer = self.platform.new_enforcer(self.cfg, self.conn)
         ccfg = self.cfg["collector"]
-        self.probe = probe or DesktopProbe(ccfg.get("foreground_provider", "auto"),
-                                           ccfg.get("idle_provider", "auto"))
-        self.batteries = ([Path(ccfg["battery_path"])] if ccfg.get("battery_path") not in (None, "auto")
-                          else find_batteries())
+        # ForegroundSource (+ fullscreen on the Foreground it returns) and IdleSource
+        self.probe = probe or self.platform.new_desktop(ccfg.get("foreground_provider", "auto"),
+                                                        ccfg.get("idle_provider", "auto"))
+        self.battery = self.platform.battery
+        self.audio = self.platform.audio
+        self.procs = self.platform.new_process_source()
+        self.batteries = self.battery.discover(ccfg.get("battery_path"))
 
         self.history: dict[str, AppHistory] = {}
-        self._pid_io: dict[int, int] = {}
         self._last_logged: dict[str, tuple[str, str, float]] = {}
         self._names: dict[str, str] = {}
         self._last_aggregate = 0.0
@@ -270,7 +252,7 @@ class OrbitDaemon:
         def _stop(sig, _frame):
             logger.info("Signal %s received — shutting down.", signal.Signals(sig).name)
             self.stop_event.set()
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        for sig in stop_signals():
             signal.signal(sig, _stop)
 
     def setup(self) -> None:
@@ -403,39 +385,7 @@ class OrbitDaemon:
             logger.info("Resumed after %.0fs of suspend — no new throttles for %ds.", slept, grace)
 
     def _snapshot(self) -> list[ProcInfo]:
-        procs: list[ProcInfo] = []
-        live: set[int] = set()
-        for proc in psutil.process_iter(_PSUTIL_ATTRS):
-            try:
-                info = proc.info
-                name = info.get("name") or ""
-                if not name:
-                    continue
-                pid = info["pid"]
-                live.add(pid)
-                uids = info.get("uids")
-                io = info.get("io_counters")
-                io_total = (io.read_bytes + io.write_bytes) if io else 0
-                prev = self._pid_io.get(pid)
-                self._pid_io[pid] = io_total
-                io_delta = max(0, io_total - prev) if prev is not None else 0
-                cmd = ""
-                if name.startswith("python"):
-                    try:
-                        cmd = " ".join(proc.cmdline())[:512]
-                    except (psutil.Error, OSError):
-                        pass
-                procs.append(ProcInfo(
-                    pid=pid, ppid=info.get("ppid") or 0, name=name,
-                    uid=uids.real if uids else None,
-                    cpu_pct=float(info.get("cpu_percent") or 0.0),
-                    io_bytes=io_delta, cgroup=read_cgroup(pid), cmdline=cmd))
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                continue
-        for pid in list(self._pid_io):
-            if pid not in live:
-                del self._pid_io[pid]
-        return procs
+        return self.procs.snapshot()
 
     def _self_pids(self) -> set[int]:
         pids = {os.getpid(), os.getppid()}
@@ -456,12 +406,12 @@ class OrbitDaemon:
         now = int(time.time())
         mono = time.monotonic()
 
-        bat: BatteryReading = read_battery(self.batteries)
+        bat: BatteryReading = self.battery.read(self.batteries)
         self._last_bat = bat
         snap = PowerSnapshot.from_reading(bat)
         fg: Foreground | None = self.probe.foreground()
         idle = self.probe.idle_ms()
-        playing = audio_pids(self.probe.env) if pcfg.get("protect_audio", True) else set()
+        playing = self.audio.playing_pids(self.probe.env) if pcfg.get("protect_audio", True) else set()
 
         procs = self._snapshot()
         apps = group_apps(
@@ -567,7 +517,7 @@ class OrbitDaemon:
                 del self._last_logged[key]
 
         self.caps = {**self.enforcer.capabilities(), **self.probe.capabilities(),
-                     "audio": "pactl" if shutil.which("pactl") else "unavailable"}
+                     "audio": self.audio.backend()}
         observed = self._observe(now, bat, fg, fg_app, idle, playing, procs)
         with transaction(self.conn):
             self.conn.executemany(

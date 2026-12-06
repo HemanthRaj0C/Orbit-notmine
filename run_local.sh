@@ -14,6 +14,7 @@
 #   ./run_local.sh status     # CLI: live status dashboard
 #   ./run_local.sh report     # CLI: battery savings report
 #   ./run_local.sh explain <app> # CLI: explain decisions for app
+#   ./run_local.sh context    # CLI: signals Orbit observes + capabilities
 #   ./run_local.sh override <app> [options] # CLI: set app corrections
 #   ./run_local.sh seed       # Mentor: seed sandbox.db with mock data
 #   ./run_local.sh e2e        # Developer: run quick pipeline check
@@ -193,6 +194,7 @@ usage() {
     echo -e "    report                CLI: generate battery report"
     echo -e "    explain <app>         CLI: explain decisions for an app"
     echo -e "    history [app]         CLI: restriction history (apply → release, reason)"
+    echo -e "    context               CLI: signals Orbit observes now + platform capabilities"
     echo -e "    override <app> [opt]  CLI: set overrides for an app"
     echo ""
     echo -e "  ${BOLD}Seeded Demo CLI Commands (demo.db / simulated data):${RESET}"
@@ -268,6 +270,9 @@ case "$COMMAND" in
         ;;
     history)
         "$PYTHON" "$PROJECT_ROOT/cli/__init__.py" --db "$PROJECT_ROOT/data/runtime/sandbox.db" history "${@:2}"
+        ;;
+    context)
+        "$PYTHON" "$PROJECT_ROOT/cli/__init__.py" --db "$PROJECT_ROOT/data/runtime/sandbox.db" context "${@:2}"
         ;;
     explain)
         if [[ -z "${2:-}" ]]; then

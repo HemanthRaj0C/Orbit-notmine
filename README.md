@@ -22,7 +22,7 @@ cd /home/hemanth/Ccp_CSBS/powerlayer
 | `./run_local.sh cleanup` | Undo any throttling a crashed daemon left behind | `sandbox.db` |
 | `./run_local.sh status` / `report` / `explain <app>` | CLI views | `sandbox.db` |
 | `./run_local.sh override <app> --always-allow` | Hard rule: never throttle `<app>` | `sandbox.db` |
-| `python3 cli/__init__.py context` | Debug: current signals (power, idle, focus, PSI, network) and pressure of restricted apps | `sandbox.db` |
+| `./run_local.sh context` | Debug: current signals (power, idle, focus, PSI, network), platform capabilities and pressure of restricted apps | `sandbox.db` |
 | `./run_local.sh benchmark` | A/B battery benchmark (must be on battery) | `sandbox.db` / `orbit.db` |
 | `./install.sh` | Install as systemd user service + `orbit` CLI | `orbit.db` |
 
@@ -87,6 +87,32 @@ Per-app **network** limiting is optional (`./install.sh --with-network`, then
 | Any X11 WM | `xdotool` or `xprop` | `xprintidle` / IRQ counters |
 
 Without focused-app detection Orbit logs decisions but never throttles.
+
+## Architecture / platform layer
+
+The daemon (`core/daemon.py`) runs one cycle: collect → group into apps →
+predict → decide → enforce. Everything OS-specific comes from
+`orbit_platform.get_platform()` (cached; picked from `sys.platform`,
+`ORBIT_PLATFORM=linux|windows` overrides it for tests):
+
+| Piece | Protocol (`orbit_platform/base.py`) | Linux adapter wraps |
+| :--- | :--- | :--- |
+| process table | `ProcessSource` | psutil + `collector/appid.py` (cgroup) |
+| focused app + fullscreen, idle | `ForegroundSource`, `IdleSource` | `collector/desktop.py` (`DesktopProbe`) |
+| audio | `AudioSource` | `collector/media.py` |
+| battery | `BatterySource` | `collector/battery.py` |
+| pressure | `PressureSource` | `collector/psi_reader.py` |
+| throttling | `EnforcerBackend` | `enforcer/` (systemd units, cgroup, network, audit) |
+| single instance | `SingleInstance` | `flock` |
+| service manager | `ServiceHost` | systemd user units (tray, benchmark) |
+
+The adapters in `orbit_platform/linux/` only delegate; the logic stays in
+`collector/`, `enforcer/` and `context/`. Shared code (`policy/`, `model/`,
+`storage/`, `core/config.py`, `context/focus.py` + `store.py`) imports nothing
+OS-specific; `tests/test_platform.py` enforces it. `orbit status` and
+`orbit context` show a **Capabilities** block (✓/✗, with the reason for every
+✗). `orbit_platform/windows/` is a stub until Group 4. On Windows the runtime
+directory will be `%LOCALAPPDATA%\Orbit` (`core/paths.py`).
 
 ## First run on any distro
 

@@ -35,7 +35,7 @@ from core.paths import DAEMON_PID, MODEL_PATH, resolve      # noqa: E402
 
 logger = logging.getLogger("orbit.daemon")
 
-EXIT_OK, EXIT_BUSY, EXIT_CONFIG, EXIT_DB = 0, 1, 2, 3
+EXIT_OK, EXIT_BUSY, EXIT_CONFIG, EXIT_DB, EXIT_UNSUPPORTED = 0, 1, 2, 3, 4
 
 
 def _db_error(exc: Exception) -> int:
@@ -60,6 +60,15 @@ def main(argv: list[str] | None = None) -> int:
 
     from storage.db import MigrationError, legacy_db_path, migrate_legacy_db_name
 
+    # Fail fast and readably on a platform that has no implementation yet
+    # (e.g. Windows before Group 4) — before any log, lock or DB file is created.
+    from orbit_platform import get_platform
+    try:
+        get_platform()
+    except NotImplementedError as exc:
+        print(f"Orbit: this platform is not supported yet ({exc}).", file=sys.stderr)
+        return EXIT_UNSUPPORTED
+
     if args.cleanup:
         # Undoing restrictions must work even with a broken config.yaml.
         watcher = ConfigWatcher()
@@ -67,12 +76,12 @@ def main(argv: list[str] | None = None) -> int:
         db_path = resolve(args.db or cfg["storage"]["db_path"])
         from core.daemon import setup_logging
         setup_logging(cfg, verbose=args.verbose)
-        from enforcer import cleanup_database
+        from orbit_platform import get_platform
         legacy = legacy_db_path(db_path)
         if not db_path.exists() and legacy is not None and legacy.exists():
             db_path = legacy          # not migrated to orbit.db yet: clean the old file in place
         try:
-            n = cleanup_database(db_path, cfg)
+            n = get_platform().cleanup_restrictions(db_path, cfg)
         except MigrationError as exc:
             return _db_error(exc)
         print(f"Orbit cleanup: undid {n} restriction(s).")

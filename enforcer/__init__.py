@@ -38,7 +38,6 @@ import logging
 import os
 import sqlite3
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -46,19 +45,10 @@ from enforcer import systemd_scope
 from enforcer.audit import PowerSnapshot, RestrictionLog, cpu_usage_usec, unit_cgroups
 from enforcer.cgroup import CgroupEnforcer, pid_starttime, _find_user_cgroup
 from enforcer.network import NetworkEnforcer
+from orbit_platform.base import Target  # noqa: F401  (re-exported: enforcer.Target)
 from storage.db import transaction
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class Target:
-    """What to throttle: one app."""
-    key: str
-    name: str
-    units: list[str] = field(default_factory=list)
-    pids: list[int] = field(default_factory=list)
-    cgroups: list[str] = field(default_factory=list)
 
 
 def _user_cgroup_root() -> str:

@@ -515,7 +515,7 @@ def test_daemon_real_cycle_writes_events_and_never_throttles_unknown_fg(tmp_path
     probe.capabilities.return_value = {"foreground": None, "idle": None}
     with patch.dict(os.environ, {"ORBIT_RUNTIME_DIR": d}), \
          patch("core.daemon.read_state", return_value={}), \
-         patch("core.daemon.audio_pids", return_value=set()):
+         patch("collector.media.audio_pids", return_value=set()):
         dmn = OrbitDaemon(Path(d) / "o.db", cli_shadow=False, model=model, probe=probe,
                           config_watcher=ConfigWatcher(cfgp))
         dmn.enforcer.throttle = MagicMock(return_value="x")

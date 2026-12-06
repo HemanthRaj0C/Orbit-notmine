@@ -21,7 +21,7 @@ Restart=on-failure
 RestartSec=10
 # 2 = invalid config.yaml, 3 = database schema problem: restarting can't fix
 # either (see `journalctl --user -u orbit`).
-RestartPreventExitStatus=2 3
+RestartPreventExitStatus=2 3 4
 TimeoutStopSec=20
 # A battery saver should itself be light.
 Nice=5

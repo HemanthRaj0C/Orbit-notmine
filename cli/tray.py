@@ -493,9 +493,8 @@ def _pid_alive(pid) -> bool:
 
 def _systemd_unit_active(unit: str = DAEMON_UNIT) -> bool:
     try:
-        r = subprocess.run(["systemctl", "--user", "is-active", unit],
-                           capture_output=True, text=True, timeout=3)
-        return r.stdout.strip() == "active"
+        from orbit_platform import get_platform
+        return get_platform().service_host.is_active(unit, timeout=3)
     except Exception:
         return False
 
@@ -697,7 +696,8 @@ class OrbitTrayApp:
         logger.info(">>> Menu clicked: Restart Daemon")
         try:
             if _systemd_unit_active():
-                cmd = ["systemctl", "--user", "restart", DAEMON_UNIT]
+                from orbit_platform import get_platform
+                cmd = get_platform().service_host.restart_command(DAEMON_UNIT)
             else:
                 cmd = [str(PROJECT_ROOT / "run_local.sh"), "restart-daemon"]
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)

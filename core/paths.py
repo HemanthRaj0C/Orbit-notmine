@@ -6,16 +6,34 @@ Single source of truth for filesystem locations.
 Every path is absolute and derived from the project root, so scripts work no
 matter which directory they are launched from (systemd, tray, cron, a shell
 in another folder).  Override the runtime directory with $ORBIT_RUNTIME_DIR.
+
+Linux (and any non-Windows OS): runtime data lives in <project>/data/runtime.
+Windows: in %LOCALAPPDATA%\\Orbit (Group 4); relative config paths under
+"data/runtime/" (db_path, log_file) are mapped there by `resolve`.
 """
 
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
+from typing import Mapping
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-RUNTIME_DIR = Path(os.environ.get("ORBIT_RUNTIME_DIR", PROJECT_ROOT / "data" / "runtime"))
+
+def default_runtime_dir(platform: str | None = None,
+                        env: Mapping[str, str] | None = None) -> Path:
+    """Runtime directory when $ORBIT_RUNTIME_DIR is not set."""
+    platform = sys.platform if platform is None else platform
+    env = os.environ if env is None else env
+    if platform == "win32":
+        base = env.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "Orbit"
+    return PROJECT_ROOT / "data" / "runtime"
+
+
+RUNTIME_DIR = Path(os.environ.get("ORBIT_RUNTIME_DIR", default_runtime_dir()))
 CONFIG_PATH = Path(os.environ.get("ORBIT_CONFIG", PROJECT_ROOT / "config.yaml"))
 STATE_PATH = RUNTIME_DIR / "state.json"
 DAEMON_PID = RUNTIME_DIR / "daemon.pid"
@@ -56,6 +74,11 @@ TRAY_UNIT = "orbit-tray.service"
 
 
 def resolve(path: str | Path) -> Path:
-    """Resolve a config path: absolute stays, relative is relative to PROJECT_ROOT."""
+    """Resolve a config path: absolute stays, relative is relative to PROJECT_ROOT
+    (on Windows, "data/runtime/…" goes to RUNTIME_DIR instead)."""
     p = Path(path).expanduser()
-    return p if p.is_absolute() else PROJECT_ROOT / p
+    if p.is_absolute():
+        return p
+    if sys.platform == "win32" and p.parts[:2] == ("data", "runtime"):
+        return RUNTIME_DIR.joinpath(*p.parts[2:])
+    return PROJECT_ROOT / p

@@ -341,18 +341,16 @@ def generate_report(
 
 def _systemd_active() -> bool:
     try:
-        r = subprocess.run(["systemctl", "--user", "is-active", DAEMON_UNIT],
-                           capture_output=True, text=True, timeout=5)
-        return r.stdout.strip() == "active"
+        from orbit_platform import get_platform
+        return get_platform().service_host.is_active(DAEMON_UNIT, timeout=5)
     except Exception:
         return False
 
 
 def _systemd_installed() -> bool:
     try:
-        r = subprocess.run(["systemctl", "--user", "cat", DAEMON_UNIT],
-                           capture_output=True, text=True, timeout=5)
-        return r.returncode == 0
+        from orbit_platform import get_platform
+        return get_platform().service_host.is_installed(DAEMON_UNIT, timeout=5)
     except Exception:
         return False
 
