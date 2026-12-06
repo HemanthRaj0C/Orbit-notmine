@@ -22,7 +22,7 @@ dependencies = [
 dev = ["pytest", "pytest-cov"]
 
 [tool.setuptools.packages.find]
-include = ["cli*", "collector*", "core*", "enforcer*", "evaluation*", "model*", "policy*", "storage*", "tools*"]
+include = ["cli*", "collector*", "context*", "core*", "enforcer*", "evaluation*", "model*", "policy*", "storage*", "tools*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

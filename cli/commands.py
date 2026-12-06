@@ -9,6 +9,7 @@ Commands:
   override — "always allow spotify" / "reset dropbox" — writes correction_factor
   report   — battery savings summary over a time window
   history  — restriction audit trail (restriction_events): apply → release
+  context  — debug: the current Context + PSI of restricted units (observation only)
   mode / purge
 """
 
@@ -129,6 +130,7 @@ def cmd_status(db_path: Path, limit: int = 20) -> None:
         kv("throttled now", ", ".join(health["throttled_apps"]) or dim("none"))
         if health["battery_pct"] is not None:
             kv("battery", f"{health['battery_pct']:.1f}%" + (dim("  (on AC)") if health["on_ac"] else ""))
+        kv("pressure", pressure_line())
         if health["errors"]:
             kv("cycle errors", red(str(health["errors"])))
         if alive and health.get("config_error"):
@@ -638,7 +640,7 @@ def cmd_purge(db_path: Path, older_than_days: int | None, yes: bool) -> None:
     """
     Delete recorded usage history (privacy). Overrides are kept.
 
-    orbit purge --yes                 # delete all events + decisions
+    orbit purge --yes                 # delete all events, decisions, focus + context history
     orbit purge --older-than 7 --yes  # keep the last 7 days
     """
     if not yes:
@@ -654,10 +656,15 @@ def cmd_purge(db_path: Path, older_than_days: int | None, yes: bool) -> None:
         # Closed restriction history only: open rows belong to live restrictions.
         n4 = conn.execute("DELETE FROM restriction_events WHERE released_at IS NOT NULL "
                           "AND applied_at < ?", (cutoff,)).rowcount
+        # Focus history: closed stints only (the open one belongs to the running
+        # daemon, which closes it); --older-than keeps stints that ended later.
+        n5 = conn.execute("DELETE FROM focus_events WHERE ended_at IS NOT NULL "
+                          "AND ended_at < ?", (cutoff,)).rowcount
+        n6 = conn.execute("DELETE FROM context_samples WHERE ts < ?", (cutoff,)).rowcount
     conn.execute("VACUUM")
     conn.close()
     print(green("  ✓") + f"  Deleted {n1} events, {n2} hourly buckets, {n3} decisions, "
-                         f"{n4} restriction records.")
+                         f"{n4} restriction records, {n5} focus records, {n6} context samples.")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -735,4 +742,154 @@ def cmd_history(db_path: Path, app_name: str | None = None, limit: int = 20) -> 
     ])
     print(dim("\n  * Battery drop while restricted is OBSERVATIONAL, not causal: the whole"))
     print(dim("    system's drain changes for many reasons. shadow = would have been restricted."))
+    print()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# context (debug, observation only)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _pct(v: float | None) -> str:
+    return "—" if v is None else f"{v:.1f}%"
+
+
+def pressure_line(root: Path | None = None) -> str:
+    """One line of system PSI (some, avg10) for `orbit status`."""
+    from context.signals import CGROUP_ROOT, read_psi
+    psi = read_psi(CGROUP_ROOT if root is None else root)
+    if all(psi[k] is None for k in ("psi_cpu_some_avg10", "psi_mem_some_avg10", "psi_io_some_avg10")):
+        return dim("unavailable (kernel without PSI)")
+    return (f"cpu {_pct(psi['psi_cpu_some_avg10'])}  mem {_pct(psi['psi_mem_some_avg10'])}  "
+            f"io {_pct(psi['psi_io_some_avg10'])}  " + dim("(some, avg10)"))
+
+
+def restricted_units(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
+    """
+    (unit, app, mode) of every unit restricted right now: live restrictions
+    (active_restrictions) and open shadow / live audit rows (restriction_events).
+    """
+    out: dict[str, tuple[str, str, str]] = {}
+    try:
+        for target, app in conn.execute(
+                "SELECT target, app_name FROM active_restrictions WHERE target LIKE 'unit:%'"):
+            unit = target.split(":", 1)[1]
+            out[unit] = (unit, app or "?", "live")
+    except sqlite3.Error:
+        pass
+    try:
+        for units, app, shadow in conn.execute(
+                "SELECT unit, app_name, shadow FROM restriction_events "
+                "WHERE released_at IS NULL AND unit IS NOT NULL ORDER BY applied_at"):
+            for unit in (units or "").split(","):
+                if unit and unit not in out:
+                    out[unit] = (unit, app or "?", "shadow" if shadow else "live")
+    except sqlite3.Error:
+        pass
+    return list(out.values())
+
+
+def current_context(probe: Any = None) -> tuple[Any, str | None]:
+    """Build a Context right now (the CLI's own view). Returns (ctx, idle note)."""
+    import psutil
+    from collector.battery import read_battery
+    from collector.desktop import DesktopProbe
+    from collector.media import audio_pids
+    from context.signals import build_context, session_locked
+    probe = probe or DesktopProbe()
+    fg = probe.foreground()
+    fg_name = None
+    if fg is not None:
+        try:
+            fg_name = psutil.Process(fg.pid).name()
+        except (psutil.Error, OSError):
+            fg_name = fg.app_class or f"pid {fg.pid}"
+    idle = probe.idle_ms()
+    note = None
+    if probe.capabilities().get("idle") == "interrupts":
+        # The interrupt-counter estimate needs a running sampler (the daemon's).
+        idle, note = None, "the daemon's estimate is in the last sample below"
+    names = []
+    for p in psutil.process_iter(["name"]):
+        try:
+            names.append(p.info.get("name") or "")
+        except psutil.Error:
+            continue
+    try:
+        playing = audio_pids(probe.env)
+    except Exception:
+        playing = set()
+    ctx = build_context(now=time.time(), battery=read_battery(), idle_ms=idle, fg_app=fg_name,
+                        fullscreen=bool(fg and fg.fullscreen), audio_count=len(playing),
+                        locked=session_locked(names))
+    return ctx, note
+
+
+def print_context(ctx: Any, idle_note: str | None = None) -> None:
+    d = ctx.as_dict()
+    yn = lambda v: "—" if v is None else ("yes" if v else "no")      # noqa: E731
+    kv("power", ("AC" if d["on_ac"] else "battery" if d["on_ac"] is False else "unknown")
+       + (f"  {d['battery_pct']:.1f}%" if d["battery_pct"] is not None else "  (no battery)")
+       + (f"  {d['power_w']:.2f} W" if d["power_w"] is not None else ""))
+    kv("idle", "—" + (dim(f"  ({idle_note})") if idle_note else "") if d["idle_s"] is None
+       else f"{d['idle_s']:.0f}s")
+    kv("focused app", (d["fg_app"] or dim("unknown")) + ("  [fullscreen]" if d["fullscreen"] else ""))
+    kv("session locked", yn(d["session_locked"]))
+    kv("audio streams", str(d["audio_pids"]))
+    kv("network online", yn(d["net_online"]))
+    kv("hour of week", f"{d['hour_of_week']}  ({['Mon','Tue','Wed','Thu','Fri','Sat','Sun'][d['hour_of_week'] // 24]} "
+       f"{d['hour_of_week'] % 24:02d}h)")
+    kv("PSI cpu some", f"{_pct(d['psi_cpu_some_avg10'])} avg10   {_pct(d['psi_cpu_some_avg60'])} avg60")
+    kv("PSI mem some", f"{_pct(d['psi_mem_some_avg10'])} avg10   {_pct(d['psi_mem_some_avg60'])} avg60"
+       f"   full {_pct(d['psi_mem_full_avg10'])} avg10")
+    kv("PSI io some", f"{_pct(d['psi_io_some_avg10'])} avg10   {_pct(d['psi_io_some_avg60'])} avg60")
+
+
+def cmd_context(db_path: Path, probe: Any = None) -> None:
+    """
+    Debug view of the signals Orbit observes (nothing here changes decisions).
+
+    orbit context
+    """
+    from context.signals import cgroup_pressure, unit_cgroup_path
+    header("Orbit  —  Context", "observation only: not used by the policy yet")
+    section("Now")
+    ctx, note = current_context(probe)
+    print_context(ctx, note)
+
+    if not db_path.exists():
+        print(dim(f"\n  (no database at {db_path}: no logged samples or restrictions)\n"))
+        return
+    conn = _open_db(db_path)
+    try:
+        section("Last logged sample (context_samples, ≤ 1 per minute)")
+        try:
+            row = conn.execute("SELECT ts, idle_s, fg_app, session_locked, COUNT(*) OVER () "
+                               "FROM context_samples ORDER BY ts DESC LIMIT 1").fetchone()
+        except sqlite3.Error:
+            row = None
+        if row is None:
+            print(dim("  (none yet: the daemon writes one per minute)"))
+        else:
+            ts, idle_s, fg_app, locked, n = row
+            kv("time", f"{fmt_datetime(ts)}  ({fmt_age(ts)}; {n} samples kept)")
+            kv("idle", "—" if idle_s is None else f"{idle_s:.0f}s")
+            kv("focused app", fg_app or dim("unknown"))
+            kv("session locked", "yes" if locked else "no")
+
+        section("Restricted units: cgroup pressure (some avg10 / avg60)")
+        units = restricted_units(conn)
+        if not units:
+            print(dim("  (no app is restricted right now, live or shadow)"))
+        for unit, app, mode in units:
+            path = unit_cgroup_path(unit)
+            if path is None:
+                kv(f"{app} [{mode}]", dim(f"{unit}: cgroup not found (unit gone?)"))
+                continue
+            p = cgroup_pressure(path)
+            kv(f"{app} [{mode}]",
+               f"cpu {_pct(p['psi_cpu_some_avg10'])}/{_pct(p['psi_cpu_some_avg60'])}  "
+               f"mem {_pct(p['psi_mem_some_avg10'])}/{_pct(p['psi_mem_some_avg60'])}  "
+               f"io {_pct(p['psi_io_some_avg10'])}/{_pct(p['psi_io_some_avg60'])}  " + dim(unit))
+    finally:
+        conn.close()
     print()

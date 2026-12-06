@@ -42,12 +42,19 @@ DEFAULT_HOURLY_RETENTION_DAYS: int = 30
 # Long enough for the report/explain CLI, short enough to avoid bloat.
 DEFAULT_ACTION_LOG_RETENTION_DAYS: int = 90
 
+# focus_events (foreground stints) and context_samples (≤ 1 row/min) retention.
+# Focus history is tiny and is never dropped before the raw events it explains.
+DEFAULT_FOCUS_RETENTION_DAYS: int = 180
+DEFAULT_CONTEXT_RETENTION_DAYS: int = 30
+
 
 def run(
     conn: sqlite3.Connection,
     retention_hours: int = DEFAULT_RETENTION_HOURS,
     hourly_retention_days: int = DEFAULT_HOURLY_RETENTION_DAYS,
     action_log_retention_days: int = DEFAULT_ACTION_LOG_RETENTION_DAYS,
+    focus_retention_days: int = DEFAULT_FOCUS_RETENTION_DAYS,
+    context_retention_days: int = DEFAULT_CONTEXT_RETENTION_DAYS,
 ) -> dict[str, int]:
     """
     Aggregate raw events older than `retention_hours` hours into
@@ -56,6 +63,9 @@ def run(
     Also prunes old rows from:
       - events_hourly : rows older than `hourly_retention_days` days
       - action_log    : rows older than `action_log_retention_days` days
+      - focus_events  : CLOSED rows that ended more than
+                        max(`focus_retention_days`, `retention_hours`) ago
+      - context_samples: rows older than `context_retention_days` days
 
     Returns
     -------
@@ -64,6 +74,8 @@ def run(
         "rows_deleted"     : number of raw event rows removed
         "hourly_pruned"    : number of old hourly bucket rows deleted
         "action_log_pruned": number of old action_log rows deleted
+        "focus_pruned"     : number of old focus_events rows deleted
+        "context_pruned"   : number of old context_samples rows deleted
     """
     now = int(time.time())
     # Only aggregate whole hours: the cutoff is floored to an hour boundary so a
@@ -71,6 +83,8 @@ def run(
     cutoff_ts = ((now - retention_hours * 3600) // 3600) * 3600
     hourly_cutoff = now - hourly_retention_days * 86400
     action_cutoff = now - action_log_retention_days * 86400
+    focus_cutoff = now - max(focus_retention_days * 86400, retention_hours * 3600)
+    context_cutoff = now - context_retention_days * 86400
 
     # ── Step 1: Compute per-(hour_bucket, app_name) aggregates ───────────────
     aggregate_sql = """
@@ -167,12 +181,16 @@ def run(
         action_pruned = conn.execute(
             "DELETE FROM action_log WHERE timestamp < ?", (action_cutoff,)
         ).rowcount
+        focus_pruned = _prune(conn, "DELETE FROM focus_events "
+                                    "WHERE ended_at IS NOT NULL AND ended_at < ?", focus_cutoff)
+        context_pruned = _prune(conn, "DELETE FROM context_samples WHERE ts < ?", context_cutoff)
 
-    if buckets_written or hourly_pruned or action_pruned:
+    if buckets_written or hourly_pruned or action_pruned or focus_pruned or context_pruned:
         logger.info(
             "Aggregator: wrote %d hour-buckets, deleted %d raw rows (>%dh old), "
-            "pruned %d hourly / %d action_log rows.",
+            "pruned %d hourly / %d action_log / %d focus / %d context rows.",
             buckets_written, rows_deleted, retention_hours, hourly_pruned, action_pruned,
+            focus_pruned, context_pruned,
         )
 
     # ── Step 4: WAL checkpoint ────────────────────────────────────────────────
@@ -187,7 +205,19 @@ def run(
         "rows_deleted":      rows_deleted,
         "hourly_pruned":     hourly_pruned,
         "action_log_pruned": action_pruned,
+        "focus_pruned":      focus_pruned,
+        "context_pruned":    context_pruned,
     }
+
+
+def _prune(conn: sqlite3.Connection, sql: str, cutoff: int) -> int:
+    """Run a retention DELETE; 0 if the table doesn't exist (DB opened without migrations)."""
+    try:
+        return conn.execute(sql, (cutoff,)).rowcount
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):
+            return 0
+        raise
 
 
 def get_stats(conn: sqlite3.Connection) -> dict[str, int]:

@@ -11,6 +11,8 @@ One cycle:
   5. per app: features from in-memory history → PolicyEngine vote →
      ThrottleStateMachine (hysteresis) → Enforcer transition
   6. write events / decisions / heartbeat in ONE transaction
+     (+ observation only: focus_events transitions and a context_samples row
+     at most once a minute, in a savepoint so they can never break the cycle)
   7. run the aggregator once an hour
 
 Safety properties:
@@ -50,6 +52,7 @@ from collector.appid import App, ProcInfo, app_of_pid, group_apps, read_cgroup
 from collector.battery import BatteryReading, find_batteries, read_battery
 from collector.desktop import DesktopProbe, Foreground
 from collector.media import audio_pids
+from context import Context, ContextLog, FocusTarget, FocusTracker, build_context, session_locked
 from core.config import ConfigWatcher
 from core.paths import DAEMON_PID, MODEL_PATH, PROJECT_ROOT, RUNTIME_DIR, resolve
 from core.state import effective_shadow, read_state
@@ -256,6 +259,10 @@ class OrbitDaemon:
         self.errors = 0
         self.started_ts = int(time.time())
         self.caps: dict[str, Any] = {}
+        # Observation only (G2): never read by the policy engine or the model.
+        self.focus = FocusTracker(self.conn, self.cfg["learning"]["idle_gap_seconds"])
+        self.context_log = ContextLog(self.conn)
+        self.context: Context | None = None
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -272,6 +279,7 @@ class OrbitDaemon:
         if recovered:
             logger.warning("Undid %d restriction(s) left by a previous run.", recovered)
         self._seed_history()
+        self._recover_focus()
         self._snapshot()          # prime psutil's per-process cpu_percent (first call is 0)
         self.caps = {**caps}
         logger.info("Orbit daemon started (pid=%d, db=%s, shadow=%s, batteries=%s).",
@@ -285,6 +293,11 @@ class OrbitDaemon:
             self.enforcer.teardown("shutdown", self._snap())
         except Exception as exc:
             logger.error("Enforcer teardown failed: %s", exc)
+        try:
+            with transaction(self.conn):
+                self.focus.close(int(time.time()))
+        except Exception as exc:
+            logger.warning("Could not close the focus history row: %s", exc)
         try:
             self._write_health("stopped", getattr(self, "_last_bat", None))
         except Exception:
@@ -359,6 +372,7 @@ class OrbitDaemon:
             self.shadow_sm.configure(self.cfg["policy"]["throttle_votes"],
                                      self.cfg["policy"]["release_votes"])
             self.enforcer.set_regret_window(self.cfg["policy"]["regret_window_minutes"])
+            self.focus.idle_gap_s = float(self.cfg["learning"]["idle_gap_seconds"])
             logging.getLogger().setLevel(getattr(logging, self.cfg["logging"]["level"], logging.INFO))
             self.corrector.invalidate()
 
@@ -449,8 +463,9 @@ class OrbitDaemon:
         idle = self.probe.idle_ms()
         playing = audio_pids(self.probe.env) if pcfg.get("protect_audio", True) else set()
 
+        procs = self._snapshot()
         apps = group_apps(
-            self._snapshot(),
+            procs,
             whitelist=list(pcfg["whitelist"]) + list(pcfg.get("extra_whitelist", [])),
             self_pids=self._self_pids(),
             self_markers=_SELF_MARKERS,
@@ -553,6 +568,7 @@ class OrbitDaemon:
 
         self.caps = {**self.enforcer.capabilities(), **self.probe.capabilities(),
                      "audio": "pactl" if shutil.which("pactl") else "unavailable"}
+        observed = self._observe(now, bat, fg, fg_app, idle, playing, procs)
         with transaction(self.conn):
             self.conn.executemany(
                 """INSERT INTO events (timestamp, app_name, pid, event_type, cpu_pct, net_bytes,
@@ -563,6 +579,7 @@ class OrbitDaemon:
                 self.engine.log_decision(d, enforcer_cmd=cmd if cmd and cmd != "release" else None,
                                          battery_before=bat.percent)
             self._write_health(None, bat)
+            self._write_observations(*observed)
 
         if time.time() - self._last_aggregate >= _AGGREGATE_EVERY:
             self._last_aggregate = time.time()
@@ -570,7 +587,9 @@ class OrbitDaemon:
             try:
                 aggregator.run(self.conn, retention_hours=s["raw_retention_hours"],
                                hourly_retention_days=s["hourly_retention_days"],
-                               action_log_retention_days=s["action_log_retention_days"])
+                               action_log_retention_days=s["action_log_retention_days"],
+                               focus_retention_days=s["focus_retention_days"],
+                               context_retention_days=s["context_retention_days"])
             except sqlite3.Error as exc:
                 logger.error("Aggregation failed: %s", exc)
 
@@ -579,6 +598,60 @@ class OrbitDaemon:
                   f"fg={fg_app.name if fg_app else None} idle={idle} "
                   f"throttled={self.enforcer.throttled_names()} shadow={self.shadow}\n")
         return idle is None or idle < 60_000
+
+    # ── Observation only (G2): focus history + context samples ───────────────
+    # Runs after every decision of the cycle has been made and uses only values
+    # the cycle already collected (+ a few sysfs reads), so it cannot change a
+    # decision. Any failure is logged and swallowed.
+
+    def _recover_focus(self) -> None:
+        """Close focus rows a crashed run left open, at its last heartbeat."""
+        try:
+            row = self.conn.execute(
+                "SELECT last_cycle_ts FROM daemon_health WHERE id = 1").fetchone()
+            with transaction(self.conn):
+                self.focus.recover(row[0] if row else None, int(time.time()))
+        except Exception as exc:
+            logger.warning("Focus history recovery failed: %s", exc)
+
+    def _observe(self, now: int, bat: BatteryReading, fg: Foreground | None, fg_app: App | None,
+                 idle: int | None, playing: set[int], procs: list[ProcInfo]
+                 ) -> tuple[Context | None, FocusTarget | None, bool]:
+        try:
+            locked = session_locked(p.name for p in procs)
+            target = None
+            if fg is not None:
+                if fg_app is not None:
+                    target = FocusTarget(fg_app.name, fg_app.key, fg.pid, bool(fg.fullscreen),
+                                         fg.provider or None)
+                else:      # focused window of an app Orbit doesn't manage (other uid, …)
+                    pname = next((p.name for p in procs if p.pid == fg.pid), None)
+                    target = FocusTarget(fg.app_class or pname or f"pid {fg.pid}", f"pid:{fg.pid}",
+                                         fg.pid, bool(fg.fullscreen), fg.provider or None)
+            ctx = build_context(now=now, battery=bat, idle_ms=idle,
+                                fg_app=target.app_name if target else None,
+                                fullscreen=bool(target and target.fullscreen),
+                                audio_count=len(playing), locked=locked)
+            self.context = ctx
+            return ctx, target, locked
+        except Exception as exc:
+            logger.warning("Context build failed (observation only): %s", exc)
+            return None, None, False
+
+    def _write_observations(self, ctx: Context | None, target: FocusTarget | None,
+                            locked: bool) -> None:
+        """Inside the cycle transaction, in a savepoint: a failure here rolls back only itself."""
+        if ctx is None:
+            return
+        try:
+            with transaction(self.conn):
+                change = self.focus.observe(ctx.ts, target, idle_s=ctx.idle_s, locked=locked)
+                if change:
+                    logger.debug("focus: %s", change)
+                self.context_log.maybe_write(ctx)
+        except Exception as exc:
+            logger.warning("Could not record focus/context (observation only): %s", exc)
+            self.focus.forget()                # a fresh row is opened next cycle
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 

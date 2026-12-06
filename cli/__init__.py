@@ -26,7 +26,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT))
 
 from cli.commands import (cmd_status, cmd_explain, cmd_override, cmd_report, cmd_mode, cmd_purge,
-                          cmd_history)
+                          cmd_history, cmd_context)
 
 
 DEFAULT_DB = _ROOT / "data" / "runtime" / "sandbox.db"
@@ -48,6 +48,7 @@ Examples:
   orbit report --hours 48
   orbit history
   orbit history zen --limit 50
+  orbit context
         """,
     )
 
@@ -124,12 +125,17 @@ Examples:
                         help="only this app (case-insensitive)")
     p_hist.add_argument("--limit", type=int, default=20, help="Max rows (default: 20)")
 
+    # ── context ───────────────────────────────────────────────────────────────
+    sub.add_parser("context", help="Debug: current signals (power, idle, focus, PSI, network) "
+                                   "and cgroup pressure of restricted units (observation only)")
+
     # ── mode ──────────────────────────────────────────────────────────────────
     p_mode = sub.add_parser("mode", help="Show or set enforcement mode (shadow/live/pause/resume)")
     p_mode.add_argument("mode", nargs="?", choices=["shadow", "live", "pause", "resume"])
 
     # ── purge ─────────────────────────────────────────────────────────────────
-    p_purge = sub.add_parser("purge", help="Delete recorded usage history (privacy)")
+    p_purge = sub.add_parser("purge", help="Delete recorded usage history: events, decisions, "
+                                           "restriction, focus and context records (privacy)")
     p_purge.add_argument("--older-than", type=int, default=None, metavar="DAYS",
                          help="Only delete data older than DAYS days")
     p_purge.add_argument("--yes", action="store_true", help="Confirm deletion")
@@ -174,6 +180,8 @@ def main(argv: list[str] | None = None) -> None:
         cmd_report(db, hours=args.hours)
     elif args.command == "history":
         cmd_history(db, app_name=args.app, limit=args.limit)
+    elif args.command == "context":
+        cmd_context(db)
     elif args.command == "mode":
         cmd_mode(args.mode)
     elif args.command == "purge":

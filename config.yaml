@@ -12,6 +12,9 @@ storage:
   raw_retention_hours: 504           # 21 days: kept for Phase 2 real-data training (was 48)
   hourly_retention_days: 30          # hourly aggregate buckets older than this are deleted
   action_log_retention_days: 90      # action_log entries older than this are deleted
+  focus_retention_days: 180          # focus_events (which app had the focused window, when); never
+                                     # shorter than raw_retention_hours
+  context_retention_days: 30         # context_samples (battery/PSI/idle snapshot, ≤ 1 per minute)
 
 # ── Collector ────────────────────────────────────────────────
 collector:
@@ -48,6 +51,11 @@ policy:
   throttle_votes: 3                  # consecutive "throttle" decisions before acting (hysteresis)
   release_votes: 2                   # consecutive "allow" decisions before releasing
   resume_grace_seconds: 120          # no new throttles right after suspend/resume
+
+# ── Learning (observation only for now) ──────────────────────
+learning:
+  idle_gap_seconds: 120              # no keyboard/mouse input for this long = you're away:
+                                     # the current focus stint ends (focus time ≠ wall time)
 
 # ── Mode ─────────────────────────────────────────────────────
 # Default mode when no runtime toggle is set. Recommended: true until you've

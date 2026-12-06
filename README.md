@@ -22,6 +22,7 @@ cd /home/hemanth/Ccp_CSBS/powerlayer
 | `./run_local.sh cleanup` | Undo any throttling a crashed daemon left behind | `sandbox.db` |
 | `./run_local.sh status` / `report` / `explain <app>` | CLI views | `sandbox.db` |
 | `./run_local.sh override <app> --always-allow` | Hard rule: never throttle `<app>` | `sandbox.db` |
+| `python3 cli/__init__.py context` | Debug: current signals (power, idle, focus, PSI, network) and pressure of restricted apps | `sandbox.db` |
 | `./run_local.sh benchmark` | A/B battery benchmark (must be on battery) | `sandbox.db` / `orbit.db` |
 | `./install.sh` | Install as systemd user service + `orbit` CLI | `orbit.db` |
 
@@ -181,8 +182,32 @@ Creates a `.venv` (works on PEP 668 distros), installs `orbit.service` +
   runs, it keeps the previous config and `orbit status` / the tray show
   "config error — using previous config".
 
+## What Orbit records
+
+Everything is stored locally in one SQLite file (`data/runtime/sandbox.db` when
+run locally, `data/runtime/orbit.db` when installed). Nothing is sent anywhere.
+Retention keys live under `storage:` in `config.yaml`; the aggregator applies
+them once an hour.
+
+| Table | What is in it | Kept for | Privacy note |
+| :--- | :--- | :--- | :--- |
+| `events` | One row per relevant app per cycle: app name, main pid, focused or not, CPU %, disk bytes, battery %, on AC. `net_bytes` stays NULL (not measured). | `raw_retention_hours` (default 48 h; the shipped config uses 504 h = 21 days for training), then folded into `events_hourly` | App names and when they ran. No window titles, URLs, file names or command lines. |
+| `events_hourly` | Hourly per-app averages (CPU, battery level and drain, event count). | `hourly_retention_days` (30) | Aggregates of the above. |
+| `action_log` | Policy decisions: app, label, confidence, action, reason, battery before/after. Written on changes (and every 10 min per app at most). | `action_log_retention_days` (90) | Explains why an app was (not) throttled. |
+| `restriction_events` | Each restriction from apply to release (live and shadow): reason, battery/watts at both ends, CPU seconds while restricted, regret. | Until `orbit purge` (closed rows only) | App names and times. |
+| `focus_events` | Foreground history: which app had the focused window, from when to when, fullscreen or not, detection provider. Written only when focus changes; idle (`learning.idle_gap_seconds`, default 120 s) or a lock screen ends a stint. | `focus_retention_days` (180), never shorter than raw events | App names and times only (no window titles). Used later to learn usage windows. |
+| `context_samples` | At most one snapshot per minute: on AC, battery %, watts, idle seconds, focused app name, fullscreen, number of audio streams, PSI pressure (cpu/mem/io), network up, hour of week, screen locked. | `context_retention_days` (30) | Coarse system state; the focused app name is the only per-app field. |
+| `user_corrections` | Your `orbit override` rules. | Until changed (`purge` keeps them) | — |
+| `active_restrictions`, `daemon_health` | What is restricted right now (so it can always be undone) and the daemon heartbeat. | Live state only | — |
+
+`focus_events` and `context_samples` are **observation only**: the policy and
+the model do not read them yet. `orbit context` prints the current signals and
+the cgroup pressure of restricted apps.
+
 ## Privacy
 
-All data stays local in `data/runtime/*.db` (which apps ran, CPU use, decisions).
-`orbit purge --yes` deletes the history (`--older-than DAYS` to keep recent data);
-retention is configured under `storage:` in `config.yaml`.
+All data stays local in `data/runtime/*.db` (see the table above).
+`orbit purge --yes` deletes events, hourly buckets, decisions, closed restriction
+records, focus history and context samples (`--older-than DAYS` keeps the last
+DAYS days); your overrides are kept. Retention is configured under `storage:`
+in `config.yaml`.

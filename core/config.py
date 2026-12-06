@@ -65,6 +65,8 @@ DEFAULTS: dict[str, Any] = {
         "raw_retention_hours": 48,
         "hourly_retention_days": 30,
         "action_log_retention_days": 90,
+        "focus_retention_days": 180,      # focus_events (foreground history); kept at least as long as raw events
+        "context_retention_days": 30,     # context_samples (≤ 1 row per minute)
     },
     "collector": {
         "poll_interval_idle": 45,
@@ -89,6 +91,9 @@ DEFAULTS: dict[str, Any] = {
         "release_votes": 2,               # consecutive allow decisions before releasing
         "resume_grace_seconds": 120,      # no new throttles right after suspend/resume
         "regret_window_minutes": 5,       # released for foreground within this long after being applied = "regret" (audit trail)
+    },
+    "learning": {
+        "idle_gap_seconds": 120,          # no input for this long = user away: the focus stint ends
     },
     "shadow_mode": True,
     "notifications": True,
@@ -274,6 +279,8 @@ SCHEMA: dict[str, Any] = {
         "raw_retention_hours": Int(1, 24 * 365),
         "hourly_retention_days": Int(1, 3650),
         "action_log_retention_days": Int(1, 3650),
+        "focus_retention_days": Int(1, 3650),
+        "context_retention_days": Int(1, 3650),
     },
     "collector": {
         "poll_interval_idle": Int(1, 3600),
@@ -298,6 +305,9 @@ SCHEMA: dict[str, Any] = {
         "release_votes": Int(1, 100),
         "resume_grace_seconds": Int(0, 3600),
         "regret_window_minutes": Int(1, 1440),
+    },
+    "learning": {
+        "idle_gap_seconds": Int(10, 86400),
     },
     "shadow_mode": Bool(),
     "notifications": Bool(),
@@ -377,6 +387,14 @@ def validate(cfg: dict[str, Any]) -> list[Problem]:
     pol["whitelist"] = merged
     pol["extra_whitelist"] = list(pol.get("extra_whitelist") or [])
     cfg["collector"]["watch_dirs"] = list(cfg["collector"].get("watch_dirs") or [])
+    st = cfg["storage"]
+    if st["focus_retention_days"] * 24 < st["raw_retention_hours"]:
+        # Not an error: the aggregator keeps focus history at least as long as raw events.
+        problems.append(Problem(
+            "storage.focus_retention_days",
+            f"{st['focus_retention_days']} days is shorter than storage.raw_retention_hours "
+            f"({st['raw_retention_hours']} h); focus history is kept as long as raw events",
+            "warning"))
     return problems
 
 
