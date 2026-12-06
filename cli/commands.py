@@ -1,13 +1,15 @@
 """
 cli/commands.py
 ───────────────
-Implementations for all four Orbit CLI commands.
+Implementations of the Orbit CLI commands.
 
 Commands:
   status   — live dashboard: running processes, throttle state, model confidence
   explain  — "why did you throttle X?" — reads action_log with full reasoning
   override — "always allow spotify" / "reset dropbox" — writes correction_factor
   report   — battery savings summary over a time window
+  history  — restriction audit trail (restriction_events): apply → release
+  mode / purge
 """
 
 from __future__ import annotations
@@ -30,7 +32,7 @@ from cli.display import (
     green, yellow, red, blue, cyan, bold, dim, magenta,
     fmt_time, fmt_datetime, fmt_age, terminal_width,
 )
-from storage.db import get_connection
+from storage.db import MigrationError, get_connection, schema_version
 from storage import aggregator
 
 
@@ -39,9 +41,13 @@ from storage import aggregator
 def _open_db(db_path: Path) -> sqlite3.Connection:
     if not db_path.exists():
         print(red(f"  ✗ Database not found: {db_path}"))
-        print(dim("  Run the daemon first: python tools/powerlayer_daemon.py --live"))
+        print(dim("  Run the daemon first: python tools/orbit_daemon.py --live"))
         sys.exit(1)
-    return get_connection(str(db_path))
+    try:
+        return get_connection(str(db_path))
+    except MigrationError as exc:
+        print(red(f"  ✗ Database problem: {exc}"))
+        sys.exit(1)
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -61,14 +67,14 @@ def daemon_health(conn: sqlite3.Connection) -> dict | None:
     try:
         r = conn.execute(
             """SELECT pid, started_ts, last_cycle_ts, cycle, shadow_mode, capabilities,
-                      throttled_apps, battery_pct, on_ac, errors, message
+                      throttled_apps, battery_pct, on_ac, errors, message, config_error
                FROM daemon_health WHERE id = 1""").fetchone()
     except sqlite3.Error:
         return None
     if not r:
         return None
     keys = ["pid", "started_ts", "last_cycle_ts", "cycle", "shadow_mode", "capabilities",
-            "throttled_apps", "battery_pct", "on_ac", "errors", "message"]
+            "throttled_apps", "battery_pct", "on_ac", "errors", "message", "config_error"]
     h = dict(zip(keys, r))
     for k in ("capabilities", "throttled_apps"):
         try:
@@ -101,6 +107,7 @@ def cmd_status(db_path: Path, limit: int = 20) -> None:
     kv("Hourly buckets",    str(stats.get("hourly_buckets", 0)))
     kv("Action log entries",str(stats.get("action_log_entries", 0)))
     kv("Apps personalised", str(stats.get("apps_with_personalization", 0)))
+    kv("DB schema",         f"v{schema_version(conn)}")
 
     # ── Daemon health + mode ──────────────────────────────────────────────────
     section("Daemon")
@@ -124,6 +131,8 @@ def cmd_status(db_path: Path, limit: int = 20) -> None:
             kv("battery", f"{health['battery_pct']:.1f}%" + (dim("  (on AC)") if health["on_ac"] else ""))
         if health["errors"]:
             kv("cycle errors", red(str(health["errors"])))
+        if alive and health.get("config_error"):
+            kv("config", red(health["config_error"]))
 
     # ── Recent events ─────────────────────────────────────────────────────────
     section("Recent Collector Events")
@@ -642,6 +651,88 @@ def cmd_purge(db_path: Path, older_than_days: int | None, yes: bool) -> None:
         n1 = conn.execute("DELETE FROM events WHERE timestamp < ?", (cutoff,)).rowcount
         n2 = conn.execute("DELETE FROM events_hourly WHERE hour_bucket < ?", (cutoff,)).rowcount
         n3 = conn.execute("DELETE FROM action_log WHERE timestamp < ?", (cutoff,)).rowcount
+        # Closed restriction history only: open rows belong to live restrictions.
+        n4 = conn.execute("DELETE FROM restriction_events WHERE released_at IS NOT NULL "
+                          "AND applied_at < ?", (cutoff,)).rowcount
     conn.execute("VACUUM")
     conn.close()
-    print(green("  ✓") + f"  Deleted {n1} events, {n2} hourly buckets, {n3} decisions.")
+    print(green("  ✓") + f"  Deleted {n1} events, {n2} hourly buckets, {n3} decisions, "
+                         f"{n4} restriction records.")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# history
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _fmt_duration(seconds: float | None) -> str:
+    if seconds is None:
+        return "—"
+    s = int(max(0, seconds))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m{s % 60:02d}s"
+    return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+
+
+def history_rows(conn: sqlite3.Connection, app_name: str | None = None,
+                 limit: int = 20, now: int | None = None) -> list[dict[str, Any]]:
+    """Recent restriction_events as display-ready dicts (newest first)."""
+    now = int(now or time.time())
+    sql = """SELECT applied_at, released_at, app_name, release_reason, battery_pct_applied,
+                    battery_pct_released, cpu_seconds_while_restricted, regret, shadow
+             FROM restriction_events"""
+    args: list[Any] = []
+    if app_name:
+        sql += " WHERE app_name = ? COLLATE NOCASE"
+        args.append(app_name)
+    sql += " ORDER BY applied_at DESC, id DESC LIMIT ?"
+    args.append(max(1, int(limit)))
+    out = []
+    for (applied, released, app, reason, b0, b1, cpu_s, regret, shadow) in conn.execute(sql, args):
+        delta = None if b0 is None or b1 is None else b1 - b0   # negative = battery dropped
+        out.append({
+            "applied":  fmt_datetime(applied),
+            "app":      app,
+            "duration": _fmt_duration((released or now) - applied) + ("" if released else " (open)"),
+            "reason":   (reason or "— still restricted") + (" · regret" if regret else ""),
+            "battery":  "—" if delta is None else f"{delta:+.1f}%".replace("+-", "-"),
+            "cpu":      "—" if cpu_s is None else f"{cpu_s:.1f}s",
+            "kind":     "shadow" if shadow else "live",
+        })
+    return out
+
+
+def cmd_history(db_path: Path, app_name: str | None = None, limit: int = 20) -> None:
+    """
+    Show the restriction audit trail.
+
+    orbit history [app] [--limit N]
+    """
+    conn = _open_db(db_path)
+    title = f"History  —  {app_name}" if app_name else "History"
+    header(title, "Restrictions from apply to release (restriction_events)")
+    try:
+        rows = history_rows(conn, app_name, limit)
+    except sqlite3.Error as exc:
+        print(red(f"  Query failed: {exc}"))
+        conn.close()
+        return
+    conn.close()
+    if not rows:
+        print(dim("\n  No restrictions recorded yet" + (f" for '{app_name}'." if app_name else ".")))
+        print()
+        return
+    section(f"Last {len(rows)} restriction(s)")
+    table(rows, [
+        ("applied",  "APPLIED",            16),
+        ("app",      "APP",                16),
+        ("kind",     "MODE",                6),
+        ("duration", "DURATION",           14),
+        ("reason",   "RELEASED BECAUSE",   24),
+        ("battery",  "BATTERY Δ*",         10),
+        ("cpu",      "CPU USED",            9),
+    ])
+    print(dim("\n  * Battery drop while restricted is OBSERVATIONAL, not causal: the whole"))
+    print(dim("    system's drain changes for many reasons. shadow = would have been restricted."))
+    print()

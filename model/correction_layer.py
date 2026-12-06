@@ -8,7 +8,7 @@ lightweight per-app adjustment based on explicit user overrides stored in
 the `user_corrections` SQLite table.
 
 How it works:
-  - User runs: `powerlayer override spotify --always-allow`
+  - User runs: `orbit override spotify --always-allow`
   - CLI writes a correction_factor to user_corrections: {app: spotify, factor: 2.0}
   - CorrectionLayer.apply() multiplies the model's raw probability for
     active_needed by 2.0 before argmax, making it harder to throttle spotify
@@ -179,7 +179,7 @@ class CorrectionLayer:
     ) -> None:
         """
         Write or update a correction factor for an app.
-        Called by the CLI `powerlayer override` command.
+        Called by the CLI `orbit override` command.
 
         factor > 1.0 → protect app (harder to throttle)
         factor < 1.0 → be aggressive with app (easier to throttle)

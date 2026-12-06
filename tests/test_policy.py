@@ -18,15 +18,29 @@ import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 from policy.engine import PolicyEngine, Decision
 from model.features import LABEL_CLASSES
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
+_OPEN_CONNS: list[sqlite3.Connection] = []
+
+
+@pytest.fixture(autouse=True)
+def _close_dbs():
+    """Close every in-memory DB a test created (no unclosed-connection ResourceWarnings)."""
+    yield
+    while _OPEN_CONNS:
+        _OPEN_CONNS.pop().close()
+
+
 def _make_db() -> sqlite3.Connection:
     """Create an in-memory SQLite DB with the action_log table."""
     conn = sqlite3.connect(":memory:")
+    _OPEN_CONNS.append(conn)
     conn.execute("""
         CREATE TABLE action_log (
             id              INTEGER PRIMARY KEY AUTOINCREMENT,

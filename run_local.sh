@@ -47,6 +47,8 @@ mkdir -p "$PID_DIR"
 # runs skip the checks unless requirements.txt or bootstrap.sh change.
 # shellcheck source=scripts/bootstrap.sh
 source "$PROJECT_ROOT/scripts/bootstrap.sh"
+# shellcheck source=scripts/orbit-procs.sh
+source "$PROJECT_ROOT/scripts/orbit-procs.sh"
 PYTHON=""
 ensure_env() {
     [[ -n "$PYTHON" ]] && return 0
@@ -78,14 +80,14 @@ start_daemon() {
         warn "orbit.service (systemd) is already running — not starting a second daemon."
         return 0
     fi
-    if pid_alive "$DAEMON_PID"; then
+    if pid_alive "$DAEMON_PID" && orbit_pid_is_daemon "$(cat "$DAEMON_PID")"; then
         warn "Orbit Daemon is already running (PID: $(cat "$DAEMON_PID"))."
         return 0
     fi
     rm -f "$DAEMON_PID"
     info "Starting Orbit Daemon in background (real data → sandbox.db)..."
     # --live = default to enforcement; the tray / `orbit mode` toggle overrides it.
-    "$PYTHON" "$PROJECT_ROOT/tools/powerlayer_daemon.py" --live --db "$PROJECT_ROOT/data/runtime/sandbox.db" \
+    "$PYTHON" "$PROJECT_ROOT/tools/orbit_daemon.py" --live --db "$PROJECT_ROOT/data/runtime/sandbox.db" \
         >> "$PID_DIR/daemon.stderr.log" 2>&1 &
     local pid=$!
     sleep 1.5
@@ -147,10 +149,18 @@ stop_pidfile() {
 
 cleanup_restrictions() {
     ensure_env --quiet
-    "$PYTHON" "$PROJECT_ROOT/tools/powerlayer_daemon.py" --cleanup --db "$PROJECT_ROOT/data/runtime/sandbox.db"
+    "$PYTHON" "$PROJECT_ROOT/tools/orbit_daemon.py" --cleanup --db "$PROJECT_ROOT/data/runtime/sandbox.db"
 }
 
 stop_daemon() {
+    # Only signal the PID if it really is an Orbit daemon — under either entry
+    # point name (orbit_daemon.py, or powerlayer_daemon.py from before the
+    # rename) — never a process that reused a stale PID.
+    if pid_alive "$DAEMON_PID" && ! orbit_pid_is_daemon "$(cat "$DAEMON_PID")"; then
+        warn "PID $(cat "$DAEMON_PID") in $DAEMON_PID is not an Orbit daemon (stale PID file) — not touching it."
+        rm -f "$DAEMON_PID"
+        return 0
+    fi
     if ! stop_pidfile "$DAEMON_PID" "Orbit Daemon"; then
         cleanup_restrictions   # it was SIGKILLed: undo anything it left throttled
     fi
@@ -182,6 +192,7 @@ usage() {
     echo -e "    status                CLI: show live test database status"
     echo -e "    report                CLI: generate battery report"
     echo -e "    explain <app>         CLI: explain decisions for an app"
+    echo -e "    history [app]         CLI: restriction history (apply → release, reason)"
     echo -e "    override <app> [opt]  CLI: set overrides for an app"
     echo ""
     echo -e "  ${BOLD}Seeded Demo CLI Commands (demo.db / simulated data):${RESET}"
@@ -254,6 +265,9 @@ case "$COMMAND" in
         ;;
     report)
         "$PYTHON" "$PROJECT_ROOT/cli/__init__.py" --db "$PROJECT_ROOT/data/runtime/sandbox.db" report "${@:2}"
+        ;;
+    history)
+        "$PYTHON" "$PROJECT_ROOT/cli/__init__.py" --db "$PROJECT_ROOT/data/runtime/sandbox.db" history "${@:2}"
         ;;
     explain)
         if [[ -z "${2:-}" ]]; then

@@ -3,7 +3,7 @@ tools/demo_live.py
 ──────────────────
 Live terminal dashboard for your project mentor.
 
-Shows — in real time — exactly what PowerLayer is doing:
+Shows — in real time — exactly what Orbit is doing:
   • The collector scanning processes
   • Rows accumulating in the in-memory buffer
   • The BatchedWriter flushing to SQLite
@@ -171,7 +171,7 @@ def _real_worker(monitor_ref: dict) -> None:
             import traceback
             traceback.print_exc()
 
-    t = threading.Thread(target=_run, name="powerlayer-monitor", daemon=True)
+    t = threading.Thread(target=_run, name="orbit-monitor", daemon=True)
     t.start()
     monitor_ref["thread"] = t
 
@@ -351,7 +351,7 @@ def _render(*, mode: str, writer: BatchedWriter, conn,
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="PowerLayer live demo dashboard."
+        description="Orbit live demo dashboard."
     )
     parser.add_argument("--sim",  action="store_true",
                         help="Simulate with real proc names + fake metrics")

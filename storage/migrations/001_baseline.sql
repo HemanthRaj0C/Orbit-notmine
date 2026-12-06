@@ -1,6 +1,10 @@
--- PowerLayer SQLite Schema
+-- Migration 001: Orbit baseline schema (the schema.sql of Orbit 1.0).
 -- All tables use INTEGER timestamps (Unix epoch seconds).
--- This file is executed once at startup by db.py if tables don't exist.
+-- Applied by storage/migrations/__init__.py inside one BEGIN IMMEDIATE
+-- transaction, then PRAGMA user_version = 1. Databases created before
+-- versioning (user_version 0) are reshaped to exactly this schema by
+-- 001_baseline.py, which runs right after this file in the same transaction.
+-- NEVER edit a released migration: add a new NNN_name.sql instead.
 
 -- ─────────────────────────────────────────────────────────────────────────────
 -- Raw per-process events (high-frequency, retained max 48 hours)
@@ -52,7 +56,7 @@ CREATE TABLE IF NOT EXISTS user_corrections (
 );
 
 -- ─────────────────────────────────────────────────────────────────────────────
--- Full audit log of every policy decision (powers `powerlayer explain <app>`)
+-- Full audit log of every policy decision (powers `orbit explain <app>`)
 -- ─────────────────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS action_log (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,

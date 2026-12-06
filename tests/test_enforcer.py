@@ -273,39 +273,7 @@ from enforcer import Target, cleanup_database   # noqa: E402
 from storage.db import get_connection           # noqa: E402
 
 
-class FakeSystemctl:
-    """Records `systemctl --user` calls and keeps per-unit properties."""
-    def __init__(self):
-        self.props: dict[str, dict[str, str]] = {}
-        self.calls: list[list[str]] = []
-
-    def __call__(self, cmd, **kw):
-        self.calls.append(cmd)
-        args = cmd[2:]
-        out = ""
-        if args[:1] == ["show"] and "--property=Version" in args:
-            out = "257\n"
-        elif args[:1] == ["show"]:
-            unit = args[1]
-            p = self.props.get(unit, {})
-            out = "".join(f"{k}={p.get(k) or '[not set]'}\n" for k in ("CPUWeight", "IOWeight"))
-        elif args[:2] == ["set-property", "--runtime"]:
-            unit = args[2]
-            for a in args[3:]:
-                k, v = a.split("=", 1)
-                self.props.setdefault(unit, {})[k] = v
-        elif args[:1] == ["is-active"]:
-            out = "active\n"
-        return MagicMock(returncode=0, stdout=out, stderr="")
-
-
-@pytest.fixture
-def fake_systemctl():
-    """A FakeSystemctl wired in as `subprocess.run`, with systemctl 'installed' and a non-root euid."""
-    fake = FakeSystemctl()
-    with patch("enforcer.systemd_scope.shutil.which", return_value="/usr/bin/systemctl"), \
-            patch("subprocess.run", side_effect=fake), patch("enforcer.os.geteuid", return_value=1000):
-        yield fake
+# FakeSystemctl and the `fake_systemctl` fixture live in tests/conftest.py.
 
 
 @pytest.fixture
@@ -314,7 +282,8 @@ def facade(tmp_path, fake_systemctl):
     db = tmp_path / "t.db"
     conn = get_connection(db)
     enf = Enforcer({"enforcer": {"cpu_throttle_weight": 20, "io_throttle_weight": 30}}, conn)
-    return enf, conn, db
+    yield enf, conn, db
+    conn.close()          # no-op if the test already closed it ("crash")
 
 
 def test_facade_throttles_unit_and_persists_undo_before_applying(facade, fake_systemctl):

@@ -49,7 +49,7 @@ bs_detect_distro() {
         # shellcheck disable=SC1090,SC1091
         BS_ID="$(. "$osr"; echo "${ID:-unknown}")"
         BS_LIKE="$(. "$osr"; echo "${ID_LIKE:-}")"
-        BS_NAME="$(. "$osr"; echo "${PRETTY_NAME:-$ID}")"
+        BS_NAME="$(. "$osr"; echo "${PRETTY_NAME:-${ID:-Linux}}")"
     fi
     BS_FAMILY=""
     for id in $BS_ID $BS_LIKE; do

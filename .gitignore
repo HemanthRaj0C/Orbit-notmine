@@ -15,8 +15,11 @@ venv/
 env/
 .env/
 
-# PowerLayer runtime data
+# Orbit runtime data
 data/runtime/
+
+# Claude Code agent worktrees / local settings
+.claude/
 
 # Trained model artifact (large binary — regenerate from train_base_model.py)
 model/base_model.joblib

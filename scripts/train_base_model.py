@@ -24,7 +24,7 @@ from sklearn.model_selection import StratifiedKFold, train_test_split
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT))
 
-from model.base_model import PowerLayerModel
+from model.base_model import OrbitModel
 from model.features import LABEL_CLASSES, engineer_features, encode_labels
 
 logging.basicConfig(
@@ -119,7 +119,7 @@ def train(data_dir: Path, out_path: Path) -> None:
 
     # 7. Train
     print("\n── Training RandomForest (class_weight='balanced') ──")
-    model = PowerLayerModel(model_path=out_path)
+    model = OrbitModel(model_path=out_path)
     stats = model.train(X_raw_train)
     print(f"  Trained on {stats['n_samples']} samples")
     print(f"  Class counts: {stats['class_counts']}")
@@ -179,7 +179,7 @@ def train(data_dir: Path, out_path: Path) -> None:
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train PowerLayer base model")
+    parser = argparse.ArgumentParser(description="Train the Orbit base model")
     parser.add_argument(
         "--data-dir", type=Path,
         default=_ROOT / "data" / "personas",

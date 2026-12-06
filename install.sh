@@ -69,8 +69,9 @@ if [[ $UNINSTALL -eq 1 ]]; then
         done
         systemctl --user daemon-reload
     fi
-    "$VENV/bin/python" "$PROJECT_ROOT/tools/powerlayer_daemon.py" --cleanup \
-        --db "$PROJECT_ROOT/data/runtime/powerlayer.db" 2>/dev/null || true
+    # (--cleanup falls back to the old powerlayer.db if orbit.db does not exist yet)
+    "$VENV/bin/python" "$PROJECT_ROOT/tools/orbit_daemon.py" --cleanup \
+        --db "$PROJECT_ROOT/data/runtime/orbit.db" 2>/dev/null || true
     rm -f "$AUTOSTART_DIR/orbit-tray.desktop" "$BIN_DIR/orbit"
     rm -f "${XDG_DATA_HOME:-$HOME/.local/share}"/icons/hicolor/*/apps/orbit*.{png,svg}
     if [[ -e "$HELPER_DST" || -e "$SUDOERS_FILE" || -e /etc/sudoers.d/powerlayer ]]; then
@@ -115,7 +116,7 @@ step "3" "CLI command"
 mkdir -p "$BIN_DIR"
 cat > "$BIN_DIR/orbit" <<EOF
 #!/bin/sh
-exec "$PYTHON" "$PROJECT_ROOT/cli/__init__.py" --db "$PROJECT_ROOT/data/runtime/powerlayer.db" "\$@"
+exec "$PYTHON" "$PROJECT_ROOT/cli/__init__.py" --db "$PROJECT_ROOT/data/runtime/orbit.db" "\$@"
 EOF
 chmod +x "$BIN_DIR/orbit"
 ok "Installed $BIN_DIR/orbit"
@@ -147,7 +148,12 @@ if [[ $HAS_SYSTEMD -eq 1 ]]; then
     done
     cp "$PROJECT_ROOT/scripts/orbit-tray.desktop" "$AUTOSTART_DIR/orbit-tray.desktop"
     systemctl --user daemon-reload
-    systemctl --user enable --now orbit.service
+    systemctl --user enable orbit.service
+    # restart (not just --now): an already running daemon from an older install
+    # (e.g. tools/powerlayer_daemon.py) must pick up the new unit. On its first
+    # start the daemon copies data/runtime/powerlayer.db to orbit.db (the old
+    # file is kept as powerlayer.db.migrated).
+    systemctl --user restart orbit.service
     systemctl --user enable orbit-tray.service &>/dev/null || true
     ok "orbit.service enabled and running"
     if [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]]; then
@@ -162,7 +168,7 @@ if [[ $HAS_SYSTEMD -eq 1 ]]; then
             info "  sway:     exec sh -c 'systemctl --user import-environment WAYLAND_DISPLAY SWAYSOCK; systemctl --user start orbit-tray'" ;;
     esac
 else
-    info "Start manually:  $PYTHON $PROJECT_ROOT/tools/powerlayer_daemon.py"
+    info "Start manually:  $PYTHON $PROJECT_ROOT/tools/orbit_daemon.py --db $PROJECT_ROOT/data/runtime/orbit.db"
 fi
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -1,7 +1,7 @@
 """
 tools/e2e_flow_test.py
 ─────────────────────────────────────────────────────────────────────────────
-PowerLayer — Complete End-to-End Flow Test
+Orbit — Complete End-to-End Flow Test
 
 Walks through every layer of the system and shows you exactly what is
 happening at each step:
@@ -53,7 +53,7 @@ _HERE = Path(__file__).resolve().parent
 _PROJECT_ROOT = _HERE.parent
 sys.path.insert(0, str(_PROJECT_ROOT))
 
-from model.base_model import PowerLayerModel
+from model.base_model import OrbitModel
 from model.features import (
     engineer_features, engineer_single,
     get_feature_names, LABEL_CLASSES,
@@ -124,7 +124,7 @@ def step1_db_health(conn: sqlite3.Connection) -> dict:
 
     if events == 0:
         _warn("No events in DB. Run the live daemon first:")
-        _warn("  python tools/powerlayer_daemon.py --interval 5")
+        _warn("  python tools/orbit_daemon.py --interval 5")
         sys.exit(1)
 
     # Label distribution
@@ -274,7 +274,7 @@ def step2_features(conn: sqlite3.Connection) -> pd.DataFrame:
 # STEP 3 — Base Model Inference
 # ─────────────────────────────────────────────────────────────────────────────
 
-def step3_model_inference(feat: pd.DataFrame, model: PowerLayerModel) -> None:
+def step3_model_inference(feat: pd.DataFrame, model: OrbitModel) -> None:
     _hdr(3, "Base Model Inference  (Random Forest — no personalization yet)")
 
     feat_names = get_feature_names()
@@ -367,14 +367,14 @@ def step4_correction_layer(conn: sqlite3.Connection, db_path: Path,
             print(f"  {app:<32} factor={B}{factor:.2f}{RST}  →  {direction}")
     else:
         _warn("No corrections yet. This is expected on a fresh install.")
-        _warn("They are added by: powerlayer override <app> --always-allow")
+        _warn("They are added by: orbit override <app> --always-allow")
 
     # ── Simulation: protect a real top app ───────────────────────────────────
     protect_app  = top_apps[0] if top_apps else "antigravity-ide"
     throttle_app = top_apps[-1] if len(top_apps) > 1 else "cava"
 
     print()
-    _info(f"Simulating → 'powerlayer override {protect_app} --always-allow'")
+    _info(f"Simulating → 'orbit override {protect_app} --always-allow'")
 
     # Write test correction
     corr.set_correction(protect_app, factor=2.5, db_conn=conn)
@@ -396,7 +396,7 @@ def step4_correction_layer(conn: sqlite3.Connection, db_path: Path,
 
     # ── Simulation: throttle-more ─────────────────────────────────────────────
     print()
-    _info(f"Simulating → 'powerlayer override {throttle_app} --always-throttle'")
+    _info(f"Simulating → 'orbit override {throttle_app} --always-throttle'")
     corr.set_correction(throttle_app, factor=0.3, db_conn=conn)
     corr._reload()
     _ok(f"'{throttle_app}' correction_factor = 0.3  (throttle-more)")
@@ -417,7 +417,7 @@ def step4_correction_layer(conn: sqlite3.Connection, db_path: Path,
 # ─────────────────────────────────────────────────────────────────────────────
 
 def step5_policy_engine(conn: sqlite3.Connection, db_path: Path,
-                        model: PowerLayerModel) -> None:
+                        model: OrbitModel) -> None:
     _hdr(5, "Policy Engine  — Full decide() per App")
 
     corr_layer = CorrectionLayer(db_path)
@@ -493,7 +493,7 @@ def step5_policy_engine(conn: sqlite3.Connection, db_path: Path,
 # ─────────────────────────────────────────────────────────────────────────────
 
 def step6_feedback_loop(conn: sqlite3.Connection, db_path: Path,
-                        model: PowerLayerModel, top_apps: list[str]) -> None:
+                        model: OrbitModel, top_apps: list[str]) -> None:
     _hdr(6, "Personalization Feedback Loop  — How the System Learns Your Habits")
 
     app = top_apps[0] if top_apps else "antigravity-ide"
@@ -546,7 +546,7 @@ def step6_feedback_loop(conn: sqlite3.Connection, db_path: Path,
 
     # ── Correction iterations ──────────────────────────────────────────────────
     print(f"\n  {Y}[User says: 'I always need {app}!']{RST}")
-    print(f"  {DIM}CLI:  powerlayer override {app} --always-allow{RST}\n")
+    print(f"  {DIM}CLI:  orbit override {app} --always-allow{RST}\n")
 
     print(f"  {'Iteration':<12} {'Factor':>7}  {'Pred Before':>20}  {'Pred After':>20}  "
           f"{'Conf':>6}  Flipped?")
@@ -578,7 +578,7 @@ def step6_feedback_loop(conn: sqlite3.Connection, db_path: Path,
 # STEP 7 — Live Process Snapshot
 # ─────────────────────────────────────────────────────────────────────────────
 
-def step7_live_snapshot(db_path: Path, model: PowerLayerModel) -> None:
+def step7_live_snapshot(db_path: Path, model: OrbitModel) -> None:
     _hdr(7, "Live Process Snapshot  — Your Running Processes Right Now")
 
     from collector.proc_reader import snapshot_processes, get_active_window_pid
@@ -723,11 +723,11 @@ def _seed_from_personas(db_path: Path) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="PowerLayer end-to-end flow test")
+    parser = argparse.ArgumentParser(description="Orbit end-to-end flow test")
     parser.add_argument(
         "--db",
         default=str(_PROJECT_ROOT / "data" / "runtime" / "sandbox.db"),
-        help="Path to PowerLayer DB (default: sandbox.db)",
+        help="Path to Orbit DB (default: sandbox.db)",
     )
     parser.add_argument("--live",  action="store_true",
                         help="Include Step 7: live process scan")
@@ -757,7 +757,7 @@ def main() -> None:
         print("Train it first:  python scripts/train_base_model.py")
         sys.exit(1)
 
-    model = PowerLayerModel(model_path)
+    model = OrbitModel(model_path)
     model.load()
     print(f"\n  {G}✓{RST}  Model loaded  ← {model_path}")
 
@@ -795,11 +795,11 @@ def main() -> None:
   {"  " + G + "✓" + RST + "  Live scan: ran on your real running processes" if args.live else ""}
 {data_note}
   Commands:
-    {DIM}python tools/powerlayer_daemon.py --live{RST}   # start real enforcement
+    {DIM}python tools/orbit_daemon.py --live{RST}   # start real enforcement
     {DIM}python tools/e2e_flow_test.py{RST}              # quick model check (auto-seeds)
     {DIM}python tools/e2e_flow_test.py --live{RST}       # model check + live scan
     {DIM}python tools/e2e_flow_test.py --seeded{RST}     # force fresh seed + re-test
-    {DIM}powerlayer override <app> --always-allow{RST}   # protect an app
+    {DIM}orbit override <app> --always-allow{RST}   # protect an app
 """)
 
     conn.close()

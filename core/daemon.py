@@ -19,6 +19,9 @@ Safety properties:
     (`reconcile`) and by `--cleanup` (systemd ExecStopPost)
   * unknown foreground / unknown context → never throttle
   * switching to shadow/paused releases everything immediately
+  * every restriction has one restriction_events row, closed exactly once
+    with the reason it ended (enforcer/audit.py); in shadow mode the same rows
+    are written for the restrictions that WOULD have been applied (shadow=1)
 """
 
 from __future__ import annotations
@@ -51,6 +54,7 @@ from core.config import ConfigWatcher
 from core.paths import DAEMON_PID, MODEL_PATH, PROJECT_ROOT, RUNTIME_DIR, resolve
 from core.state import effective_shadow, read_state
 from enforcer import Enforcer, Target
+from enforcer.audit import PowerSnapshot, release_reason_for
 from model.correction_layer import CorrectionLayer
 from policy.engine import Decision, PolicyEngine
 from policy.state_machine import ThrottleStateMachine
@@ -222,8 +226,8 @@ class OrbitDaemon:
 
         self.conn = get_connection(db_path)
         if model is None:
-            from model.base_model import PowerLayerModel
-            model = PowerLayerModel(MODEL_PATH)
+            from model.base_model import OrbitModel
+            model = OrbitModel(MODEL_PATH)
             model.load()
         self.model = model
         self.corrector = CorrectionLayer(str(db_path))
@@ -232,6 +236,9 @@ class OrbitDaemon:
                                    db_conn=self.conn, model=self.model, corrector=self.corrector)
         pcfg = self.cfg["policy"]
         self.sm = ThrottleStateMachine(pcfg["throttle_votes"], pcfg["release_votes"])
+        # Shadow mode: the same hysteresis on the same votes, only to record the
+        # restrictions live mode WOULD have applied (audit rows, shadow=1).
+        self.shadow_sm = ThrottleStateMachine(pcfg["throttle_votes"], pcfg["release_votes"])
         self.enforcer = Enforcer(self.cfg, self.conn)
         ccfg = self.cfg["collector"]
         self.probe = probe or DesktopProbe(ccfg.get("foreground_provider", "auto"),
@@ -270,9 +277,12 @@ class OrbitDaemon:
         logger.info("Orbit daemon started (pid=%d, db=%s, shadow=%s, batteries=%s).",
                     os.getpid(), self.db_path, self.shadow, [b.name for b in self.batteries])
 
+    def _snap(self) -> PowerSnapshot:
+        return PowerSnapshot.from_reading(getattr(self, "_last_bat", None))
+
     def teardown(self) -> None:
         try:
-            self.enforcer.teardown()
+            self.enforcer.teardown("shutdown", self._snap())
         except Exception as exc:
             logger.error("Enforcer teardown failed: %s", exc)
         try:
@@ -346,6 +356,9 @@ class OrbitDaemon:
             self.cfg = self.watcher.config
             self.engine.update_config(self.cfg["policy"])
             self.sm.configure(self.cfg["policy"]["throttle_votes"], self.cfg["policy"]["release_votes"])
+            self.shadow_sm.configure(self.cfg["policy"]["throttle_votes"],
+                                     self.cfg["policy"]["release_votes"])
+            self.enforcer.set_regret_window(self.cfg["policy"]["regret_window_minutes"])
             logging.getLogger().setLevel(getattr(logging, self.cfg["logging"]["level"], logging.INFO))
             self.corrector.invalidate()
 
@@ -355,10 +368,13 @@ class OrbitDaemon:
             logger.info("Mode changed: %s → %s", "shadow" if self.shadow else "live",
                         "shadow" if shadow else "live")
             if shadow:
-                n = self.enforcer.release_all()
+                n = self.enforcer.release_all("mode_change", self._snap())
                 for key in self.sm.throttled():
                     self.sm.commit(key, "release")
                 logger.info("Shadow mode on: released %d app(s).", n)
+            else:
+                self.enforcer.shadow_release_all("mode_change", self._snap())
+                self.shadow_sm.reset()
             self.shadow = shadow
             self.engine._shadow = shadow
 
@@ -369,6 +385,7 @@ class OrbitDaemon:
         if slept > 5:
             grace = self.cfg["policy"]["resume_grace_seconds"]
             self.sm.block_new_throttles(grace)
+            self.shadow_sm.block_new_throttles(grace)
             logger.info("Resumed after %.0fs of suspend — no new throttles for %ds.", slept, grace)
 
     def _snapshot(self) -> list[ProcInfo]:
@@ -427,6 +444,7 @@ class OrbitDaemon:
 
         bat: BatteryReading = read_battery(self.batteries)
         self._last_bat = bat
+        snap = PowerSnapshot.from_reading(bat)
         fg: Foreground | None = self.probe.foreground()
         idle = self.probe.idle_ms()
         playing = audio_pids(self.probe.env) if pcfg.get("protect_audio", True) else set()
@@ -494,19 +512,22 @@ class OrbitDaemon:
             if transition == "throttle" and not self.shadow:
                 target = Target(key=key, name=app.name, units=sorted(app.units),
                                 pids=list(app.pids), cgroups=sorted(app.cgroups))
-                cmd = self.enforcer.throttle(target)
+                cmd = self.enforcer.throttle(target, snap)
                 if cmd:
                     self.sm.commit(key, "throttle")
                     self._notify(f"Orbit: throttled {app.name}",
                                  f"Lowered CPU/IO priority of {app.name} (not used recently).")
                     logger.info("THROTTLE %s (%s) — %s", app.name, key, d.reason)
             elif transition == "release":
-                if self.enforcer.release(key) or key not in self.enforcer.throttled_keys():
+                if self.enforcer.release(key, release_reason_for(d.reason), snap) \
+                        or key not in self.enforcer.throttled_keys():
                     self.sm.commit(key, "release")
                     cmd = "release"
                     self._notify(f"Orbit: released {app.name}",
                                  f"Restored normal priority for {app.name} ({d.reason}).")
                     logger.info("RELEASE %s (%s) — %s", app.name, key, d.reason)
+            if self.shadow:
+                self._shadow_audit(app, key, d, snap)
 
             if self._should_log(key, d, cmd):
                 decisions_to_log.append((d, cmd))
@@ -523,7 +544,9 @@ class OrbitDaemon:
 
         # Apps that exited while throttled: undo (unit may still exist briefly)
         for key in self.sm.forget_missing(present):
-            self.enforcer.release(key)
+            self.enforcer.release(key, "unit_gone", snap)
+        for key in self.shadow_sm.forget_missing(present):
+            self.enforcer.shadow_release(key, "unit_gone", snap)
         for key in list(self._last_logged):
             if key not in present:
                 del self._last_logged[key]
@@ -559,6 +582,18 @@ class OrbitDaemon:
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
+    def _shadow_audit(self, app: App, key: str, d: Decision, snap: PowerSnapshot) -> None:
+        """Shadow mode: record the restriction live mode would apply/release now."""
+        vt = self.shadow_sm.observe(key, d.vote)
+        if vt == "throttle":
+            target = Target(key=key, name=app.name, units=sorted(app.units),
+                            pids=list(app.pids), cgroups=sorted(app.cgroups))
+            if self.enforcer.shadow_throttle(target, snap):
+                self.shadow_sm.commit(key, "throttle")
+        elif vt == "release":
+            self.enforcer.shadow_release(key, release_reason_for(d.reason), snap)
+            self.shadow_sm.commit(key, "release")
+
     def _should_log(self, key: str, d: Decision, cmd: str | None) -> bool:
         prev = self._last_logged.get(key)
         now = time.time()
@@ -572,19 +607,20 @@ class OrbitDaemon:
         self.conn.execute(
             """INSERT INTO daemon_health (id, pid, started_ts, last_cycle_ts, cycle, shadow_mode,
                                           capabilities, throttled_apps, battery_pct, on_ac,
-                                          errors, message)
-               VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                          errors, message, config_error)
+               VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET
                  pid=excluded.pid, started_ts=excluded.started_ts,
                  last_cycle_ts=excluded.last_cycle_ts, cycle=excluded.cycle,
                  shadow_mode=excluded.shadow_mode, capabilities=excluded.capabilities,
                  throttled_apps=excluded.throttled_apps, battery_pct=excluded.battery_pct,
-                 on_ac=excluded.on_ac, errors=excluded.errors, message=excluded.message""",
+                 on_ac=excluded.on_ac, errors=excluded.errors, message=excluded.message,
+                 config_error=excluded.config_error""",
             (os.getpid(), self.started_ts, int(time.time()), self.cycle, int(self.shadow),
              json.dumps(self.caps), json.dumps(self.enforcer.throttled_names()),
              bat.percent if bat else None,
              None if not bat or bat.on_ac is None else int(bat.on_ac),
-             self.errors, message))
+             self.errors, message, self.watcher.error))
 
     def _notify(self, title: str, body: str) -> None:
         if not self.cfg.get("notifications", True) or not shutil.which("notify-send"):

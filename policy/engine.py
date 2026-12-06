@@ -72,7 +72,7 @@ class PolicyEngine:
     config   : the 'policy' section of config.yaml (dict)
     shadow   : global shadow_mode flag from config root
     db_conn  : open SQLite connection for action_log writes
-    model    : PowerLayerModel instance (already loaded)
+    model    : OrbitModel instance (already loaded)
     corrector: CorrectionLayer instance
     """
 
@@ -81,7 +81,7 @@ class PolicyEngine:
         config:    dict[str, Any],
         shadow:    bool,
         db_conn:   sqlite3.Connection,
-        model:     Any,    # PowerLayerModel — avoid circular import
+        model:     Any,    # OrbitModel — avoid circular import
         corrector: Any,    # CorrectionLayer
     ) -> None:
         self._cfg       = config

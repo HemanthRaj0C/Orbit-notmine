@@ -216,25 +216,17 @@ def test_generate_report_single_phase():
     assert "### Phase B — Orbit Active" in md
 
 
-@pytest.mark.xfail(strict=True, raises=ZeroDivisionError,
-                   reason="BUG: summary row divides 100/a without guarding a == 0 "
-                          "(benchmark.py generate_report, 'Est. runtime' line)")
 def test_generate_report_zero_active_drain_does_not_crash():
     """baseline > 0 and active drain exactly 0 → must not crash"""
     generate_report(_phase("A", 10.0), _phase("B", 0.0), {})
 
 
-@pytest.mark.xfail(strict=True, raises=ValueError,
-                   reason="BUG: measure_phase's '< 2 samples' result has no start_pct/end_pct and "
-                          "generate_report formats the '?' default with :.1f")
 def test_generate_report_too_few_samples_phase_does_not_crash():
     """the exact dict measure_phase returns for < 2 samples → must not crash"""
     too_few = {"phase": "Phase B — Orbit Active", "drain_rate_pct_per_hour": None, "samples": []}
     generate_report(_phase("A", 10.0), too_few, {})
 
 
-@pytest.mark.xfail(strict=True, raises=TypeError,
-                   reason="BUG: phase details format a None drain rate with :.3f")
 def test_generate_report_none_drain_phase_does_not_crash():
     """a phase whose drain is None (other fields present) → must not crash"""
     generate_report(_phase("A", 10.0), _phase("B", None), {})

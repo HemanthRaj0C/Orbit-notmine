@@ -1,7 +1,7 @@
 """
 storage/db.py
 ─────────────
-SQLite connection manager + BatchedWriter for PowerLayer.
+SQLite connection manager + BatchedWriter for Orbit.
 
 Design decisions:
 - A single persistent connection per process (thread-safe via check_same_thread=False
@@ -10,7 +10,9 @@ Design decisions:
 - BatchedWriter buffers rows in-memory and flushes as ONE transaction, either
   every `flush_interval_seconds` seconds OR when `flush_batch_size` rows
   accumulate — whichever comes first. This keeps write overhead near zero.
-- Schema is applied at connection time (idempotent CREATE TABLE IF NOT EXISTS).
+- The schema is versioned (PRAGMA user_version) and brought up to date at
+  connection time by storage/migrations (one transaction per migration,
+  backup first, downgrade protection). See storage/migrations/__init__.py.
 """
 
 from __future__ import annotations
@@ -28,7 +30,11 @@ logger = logging.getLogger(__name__)
 # Resolved at runtime by load_config() in the main entry point;
 # db.py itself is config-agnostic so it can be used in unit tests with any path.
 _DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "runtime" / "sandbox.db"
-_SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
+
+from storage.migrations import (  # noqa: E402  (re-exported for callers)
+    MigrationError, SchemaTooNewError, latest_version, schema_version,
+)
+from storage.migrations import migrate as _run_migrations  # noqa: E402
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -41,8 +47,12 @@ def get_connection(
     readonly: bool = False,
 ) -> sqlite3.Connection:
     """
-    Open (or create) the SQLite database, apply the schema + migrations, and
-    return the connection.  Enables WAL mode and sensible PRAGMAs.
+    Open (or create) the SQLite database, migrate it to the latest schema
+    version, and return the connection.  Enables WAL mode and sensible PRAGMAs.
+
+    Raises MigrationError (a migration failed and was rolled back) or
+    SchemaTooNewError (the DB was written by a newer Orbit); the connection is
+    closed in both cases.
 
     The connection is in autocommit mode (isolation_level=None).  Use
     `transaction(conn)` for multi-statement atomic writes — note that
@@ -65,17 +75,87 @@ def get_connection(
 
     # Performance / safety PRAGMAs
     conn.execute("PRAGMA busy_timeout=10000;")        # wait instead of "database is locked"
-    conn.execute("PRAGMA journal_mode=WAL;")         # concurrent reads during writes
+    _enable_wal(conn)                                 # concurrent reads during writes
     conn.execute("PRAGMA synchronous=NORMAL;")        # safe + fast (not FULL)
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.execute("PRAGMA cache_size=-8000;")          # 8 MB page cache
 
-    # Apply schema (all statements are idempotent) then migrate older DBs
-    conn.executescript(_SCHEMA_PATH.read_text())
-    migrate(conn)
+    try:
+        _run_migrations(conn, db_path)
+    except BaseException:
+        conn.close()
+        raise
 
     logger.debug("SQLite connection opened: %s (WAL mode)", db_path)
     return conn
+
+
+def _enable_wal(conn: sqlite3.Connection, timeout: float = 10.0) -> None:
+    """
+    Switch to WAL (persistent once done). Converting a rollback-journal DB
+    needs an exclusive lock and SQLite does not always run the busy handler
+    for it, so when several processes open a new/old DB at the same moment
+    (daemon + CLI + tray) retry for a while instead of failing.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) and "busy" not in str(exc):
+                raise
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
+PROD_DB_NAME = "orbit.db"
+LEGACY_DB_NAME = "powerlayer.db"
+
+
+def legacy_db_path(db_path: str | Path) -> Path | None:
+    """The pre-rename production DB (powerlayer.db) next to an orbit.db path, else None."""
+    db_path = Path(db_path)
+    return db_path.with_name(LEGACY_DB_NAME) if db_path.name == PROD_DB_NAME else None
+
+
+def migrate_legacy_db_name(db_path: str | Path) -> tuple[Path, Path] | None:
+    """
+    One-time rename powerlayer.db → orbit.db (call only while holding the
+    daemon's single-instance lock). If `db_path` is an absent orbit.db and
+    powerlayer.db exists next to it, copy it with the SQLite backup API
+    (consistent even with an un-checkpointed WAL), verify the copy, then rename
+    the old file (and its -wal/-shm) to powerlayer.db.migrated. Nothing is
+    deleted. Returns (old path, kept-as path) when it migrated, else None.
+    """
+    import os
+    db_path = Path(db_path)
+    old = legacy_db_path(db_path)
+    if old is None or db_path.exists() or not old.exists():
+        return None
+    tmp = db_path.with_name(f".{db_path.name}.migrating")
+    src = sqlite3.connect(str(old), timeout=10)
+    try:
+        dst = sqlite3.connect(str(tmp))
+        try:
+            src.backup(dst)
+            ok = dst.execute("PRAGMA quick_check").fetchone()[0]
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    if ok != "ok":
+        tmp.unlink(missing_ok=True)
+        raise sqlite3.DatabaseError(f"copy of {old} failed its integrity check: {ok}")
+    os.replace(tmp, db_path)
+    kept = old.with_name(old.name + ".migrated")
+    for suffix in ("", "-wal", "-shm"):
+        f = Path(str(old) + suffix)
+        if f.exists():
+            os.replace(f, Path(str(kept) + suffix))
+    logger.info("Migrated %s → %s (old file kept as %s)", old, db_path, kept)
+    return old, kept
 
 
 @contextmanager
@@ -103,58 +183,6 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         conn.execute("ROLLBACK")
         raise
     conn.execute("COMMIT")
-
-
-def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-
-
-def migrate(conn: sqlite3.Connection) -> None:
-    """Bring databases created by older Orbit versions up to the current schema."""
-    adds = {
-        "events": [("io_bytes", "INTEGER DEFAULT NULL"), ("on_ac", "INTEGER DEFAULT NULL")],
-        "events_hourly": [("avg_battery_pct", "REAL DEFAULT NULL")],
-        "user_corrections": [("mode", "TEXT DEFAULT NULL")],
-    }
-    for table, cols in adds.items():
-        have = _columns(conn, table)
-        for col, decl in cols:
-            if col not in have:
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
-
-    # user_corrections.app_name must be case-insensitive (Discord == discord).
-    sql = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='user_corrections'"
-    ).fetchone()
-    if sql and "NOCASE" not in sql[0].upper():
-        with transaction(conn):
-            conn.execute("ALTER TABLE user_corrections RENAME TO user_corrections_old")
-            conn.execute(
-                """CREATE TABLE user_corrections (
-                       app_name TEXT PRIMARY KEY COLLATE NOCASE,
-                       correction_factor REAL DEFAULT 1.0,
-                       observation_count INTEGER DEFAULT 0,
-                       last_updated_ts INTEGER,
-                       mode TEXT DEFAULT NULL)"""
-            )
-            # keep the most recently updated row per case-insensitive name
-            conn.execute(
-                """INSERT OR REPLACE INTO user_corrections
-                       (app_name, correction_factor, observation_count, last_updated_ts, mode)
-                   SELECT lower(app_name), correction_factor, observation_count,
-                          last_updated_ts, mode
-                   FROM user_corrections_old
-                   ORDER BY COALESCE(last_updated_ts, 0) ASC"""
-            )
-            conn.execute("DROP TABLE user_corrections_old")
-    # Legacy factor-only overrides → explicit hard-rule modes.
-    conn.execute(
-        """UPDATE user_corrections SET mode = CASE
-               WHEN correction_factor >= 2.0 THEN 'always-allow'
-               WHEN correction_factor <= 0.5 THEN 'always-throttle'
-               ELSE NULL END
-           WHERE mode IS NULL AND observation_count > 0 AND correction_factor != 1.0"""
-    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -209,7 +237,7 @@ class BatchedWriter:
             return
         self._stop_event.clear()
         self._flush_thread = threading.Thread(
-            target=self._timer_loop, name="powerlayer-writer", daemon=True
+            target=self._timer_loop, name="orbit-writer", daemon=True
         )
         self._flush_thread.start()
         logger.debug("BatchedWriter timer thread started (interval=%ss, batch=%s)",

@@ -10,7 +10,7 @@ Wants=orbit.service
 
 [Service]
 Type=simple
-ExecStart=@@PYTHON@@ @@PROJECT_ROOT@@/cli/tray.py --db @@PROJECT_ROOT@@/data/runtime/powerlayer.db
+ExecStart=@@PYTHON@@ @@PROJECT_ROOT@@/cli/tray.py --db @@PROJECT_ROOT@@/data/runtime/orbit.db
 Restart=on-failure
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1

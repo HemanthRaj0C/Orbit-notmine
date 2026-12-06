@@ -67,6 +67,6 @@ enforcer:
 # ── Logging ──────────────────────────────────────────────────
 logging:
   level: "INFO"                      # DEBUG | INFO | WARNING | ERROR
-  log_file: "data/runtime/powerlayer.log"   # rotated (max_bytes × backup_count)
+  log_file: "data/runtime/orbit.log"        # rotated (max_bytes × backup_count)
   max_bytes: 2000000
   backup_count: 3

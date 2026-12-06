@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -31,3 +32,44 @@ def db_conn(db_path):
     conn = get_connection(db_path)
     yield conn
     conn.close()
+
+
+class FakeSystemctl:
+    """Records `systemctl --user` calls and keeps per-unit properties."""
+    def __init__(self):
+        self.props: dict[str, dict[str, str]] = {}
+        self.calls: list[list[str]] = []
+        self.fail_units: set[str] = set()     # set-property fails for these units
+        self.on_set = None                    # callback(unit, assigns) before a set-property
+
+    def __call__(self, cmd, **kw):
+        self.calls.append(cmd)
+        args = cmd[2:]
+        out = ""
+        if args[:1] == ["show"] and "--property=Version" in args:
+            out = "257\n"
+        elif args[:1] == ["show"]:
+            unit = args[1]
+            p = self.props.get(unit, {})
+            out = "".join(f"{k}={p.get(k) or '[not set]'}\n" for k in ("CPUWeight", "IOWeight"))
+        elif args[:2] == ["set-property", "--runtime"]:
+            unit = args[2]
+            if self.on_set:
+                self.on_set(unit, args[3:])
+            if unit in self.fail_units:
+                return MagicMock(returncode=1, stdout="", stderr="Failed to set unit properties")
+            for a in args[3:]:
+                k, v = a.split("=", 1)
+                self.props.setdefault(unit, {})[k] = v
+        elif args[:1] == ["is-active"]:
+            out = "active\n"
+        return MagicMock(returncode=0, stdout=out, stderr="")
+
+
+@pytest.fixture
+def fake_systemctl():
+    """A FakeSystemctl wired in as `subprocess.run`, with systemctl 'installed' and a non-root euid."""
+    fake = FakeSystemctl()
+    with patch("enforcer.systemd_scope.shutil.which", return_value="/usr/bin/systemctl"), \
+            patch("subprocess.run", side_effect=fake), patch("enforcer.os.geteuid", return_value=1000):
+        yield fake

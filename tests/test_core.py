@@ -439,6 +439,7 @@ def test_db_transaction_is_atomic_on_an_autocommit_connection_old_with_conn_was(
     except sqlite3.Error:
         pass
     assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
+    conn.close()
 
 
 def test_db_migrating_an_old_db_merges_case_duplicate_overrides_and_maps(tmp_path):
@@ -460,6 +461,7 @@ def test_db_migrating_an_old_db_merges_case_duplicate_overrides_and_maps(tmp_pat
     assert rows == [("discord", "always-throttle")], rows
     assert conn.execute("SELECT mode FROM user_corrections WHERE app_name='DISCORD'").fetchone()
     assert "io_bytes" in {r[1] for r in conn.execute("PRAGMA table_info(events)")}
+    conn.close()
 
 
 def test_aggregator_battery_drain_first_last_reading_of_the_hour_not_the_level(tmp_path):
@@ -472,6 +474,7 @@ def test_aggregator_battery_drain_first_last_reading_of_the_hour_not_the_level(t
                      "VALUES (?, 'a', 'idle', 1.0, ?)", (base + i * 600, b))
     aggregator.run(conn, retention_hours=48, hourly_retention_days=30)
     drain, level = conn.execute("SELECT avg_battery_drain, avg_battery_pct FROM events_hourly").fetchone()
+    conn.close()
     assert drain == 5.0 and abs(level - 77.666) < 0.01, (drain, level)
 
 
@@ -489,6 +492,7 @@ def test_corrections_modes_are_case_insensitive_and_soft_factor_not_forced(tmp_p
     cl = CorrectionLayer(p)
     assert cl.get_mode("Spotify") == "always-allow"
     label, conf = cl.apply("tracker", "idle_likely", 0.7)
+    conn.close()
     assert conf < 1.0
 
 

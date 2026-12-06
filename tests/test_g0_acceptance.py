@@ -188,9 +188,6 @@ def test_bootstrap_empty_os_release_id_and_family(tmp_path):
 
 
 @needs_bash
-@pytest.mark.xfail(strict=True, reason="BUG (pre-existing, cosmetic): BS_NAME uses ${PRETTY_NAME:-$ID} with the "
-                                       "raw ID, so an os-release without ID/PRETTY_NAME gives an empty name "
-                                       "instead of the 'Linux' default (bootstrap.sh bs_detect_distro)")
 def test_bootstrap_empty_os_release_keeps_linux_name(tmp_path):
     """an os-release without ID/PRETTY_NAME keeps the 'Linux' display name"""
     assert _osr(tmp_path, "")["NAME"] == "Linux"

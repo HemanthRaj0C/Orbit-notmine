@@ -1,7 +1,7 @@
 """
 model/base_model.py
 ───────────────────
-Random Forest classifier for PowerLayer process state prediction.
+Random Forest classifier for Orbit process state prediction.
 
 Predicts one of three labels for any running process:
   - active_needed    → user is actively using this app; don't touch it
@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_MODEL_PATH = Path(__file__).parent / "artifacts" / "base_model.joblib"
 
 
-class PowerLayerModel:
+class OrbitModel:
     """
     Thin wrapper around a scikit-learn RandomForestClassifier.
 
@@ -200,4 +200,4 @@ class PowerLayerModel:
         ))
 
 
-OrbitModel = PowerLayerModel  # Alias for rebranded project
+PowerLayerModel = OrbitModel  # pre-rename name, kept for old imports
