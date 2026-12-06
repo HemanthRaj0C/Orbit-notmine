@@ -26,7 +26,7 @@ from model.features import (
     LABEL_CLASSES,
     RAW_FEATURE_COLS,
 )
-from model.base_model import PowerLayerModel
+from model.base_model import OrbitModel
 from model.correction_layer import CorrectionLayer
 
 
@@ -148,7 +148,7 @@ def test_encode_labels_decode_labels_roundtrip():
 
 def test_model_predict_cold_start_returns_idle_likely_with_0_0_confidence():
     """model.predict: cold-start returns idle_likely with 0.0 confidence"""
-    model = PowerLayerModel()
+    model = OrbitModel()
     label, conf = model.predict({"app_category": "browser"})
     assert label == "idle_likely"
     assert conf == 0.0
@@ -157,7 +157,7 @@ def test_model_predict_cold_start_returns_idle_likely_with_0_0_confidence():
 def test_model_train_fits_without_errors_on_small_dataset():
     """model.train: fits without errors on small dataset"""
     df = _make_sample_df(90)
-    model = PowerLayerModel()
+    model = OrbitModel()
     stats = model.train(df)
     assert stats["n_samples"] == 90
     assert model.is_ready
@@ -166,7 +166,7 @@ def test_model_train_fits_without_errors_on_small_dataset():
 def test_model_predict_returns_valid_label_confidence_in_0_1():
     """model.predict: returns valid label + confidence in (0,1]"""
     df = _make_sample_df(90)
-    model = PowerLayerModel()
+    model = OrbitModel()
     model.train(df)
     event = {
         "time_since_last_foreground": 30,
@@ -183,7 +183,7 @@ def test_model_predict_returns_valid_label_confidence_in_0_1():
 def test_model_predict_batch_shape_matches_input():
     """model.predict_batch: shape matches input"""
     df = _make_sample_df(60)
-    model = PowerLayerModel()
+    model = OrbitModel()
     model.train(df)
     labels, confs = model.predict_batch(df)
     assert len(labels) == 60
@@ -194,7 +194,7 @@ def test_model_predict_batch_shape_matches_input():
 def test_model_predict_batch_accuracy_gt_60_pct_on_clean_training_data():
     """model.predict_batch: accuracy > 60% on clean training data"""
     df = _make_sample_df(150)
-    model = PowerLayerModel()
+    model = OrbitModel()
     model.train(df)
     labels, _ = model.predict_batch(df)
     acc = (labels == df["label"].values).mean()
@@ -204,7 +204,7 @@ def test_model_predict_batch_accuracy_gt_60_pct_on_clean_training_data():
 def test_model_save_load_roundtrip_prediction_consistency(tmp_path):
     """model.save / load: roundtrip prediction consistency"""
     df = _make_sample_df(90)
-    model = PowerLayerModel()
+    model = OrbitModel()
     model.train(df)
     event = {
         "time_since_last_foreground": 100,
@@ -218,7 +218,7 @@ def test_model_save_load_roundtrip_prediction_consistency(tmp_path):
     tmp = tmp_path / "model.joblib"
     model.save(tmp)
 
-    model2 = PowerLayerModel()
+    model2 = OrbitModel()
     model2.load(tmp)
     label2, conf2 = model2.predict(event)
 
@@ -229,7 +229,7 @@ def test_model_save_load_roundtrip_prediction_consistency(tmp_path):
 def test_model_feature_importances_returns_all_feature_names_summing_to_1_0():
     """model.feature_importances: returns all feature names summing to ~1.0"""
     df = _make_sample_df(90)
-    model = PowerLayerModel()
+    model = OrbitModel()
     model.train(df)
     imps = model.feature_importances()
     assert set(imps.keys()) == set(get_feature_names())

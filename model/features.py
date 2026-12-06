@@ -1,7 +1,7 @@
 """
 model/features.py
 ─────────────────
-Feature engineering pipeline for PowerLayer.
+Feature engineering pipeline for Orbit.
 
 Design principles (per advisor review):
   - Use RELATIVE metrics (ratios) not absolutes — transfers across hardware.

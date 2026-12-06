@@ -1,7 +1,7 @@
 """
 tools/demo_enforcer.py
 ──────────────────────
-Live demo of the full PowerLayer pipeline with shadow_mode=false.
+Live demo of the full Orbit pipeline with shadow_mode=false.
 
 What this does:
   1. Spawns a CPU-burning subprocess so there's a real throttle target
@@ -29,7 +29,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT))
 
 from enforcer.cgroup import CgroupEnforcer, _pid_exists
-from model.base_model import PowerLayerModel
+from model.base_model import OrbitModel
 from model.correction_layer import CorrectionLayer
 from policy.engine import PolicyEngine
 
@@ -91,7 +91,7 @@ def spawn_stress_worker() -> subprocess.Popen:
 # ── Main demo ─────────────────────────────────────────────────────────────────
 
 def main() -> None:
-    banner("PowerLayer — Live Enforcer Demo (shadow_mode=false)", G)
+    banner("Orbit — Live Enforcer Demo (shadow_mode=false)", G)
     print(f"\n{DIM}This demo actually throttles a real process via cgroups v2.{RST}")
     print(f"{DIM}No root required — uses your own user cgroup slice.{RST}\n")
 
@@ -112,7 +112,7 @@ def main() -> None:
         print(f"  {R}✗ No model found at {model_path}{RST}")
         print("  Run: python scripts/train_base_model.py")
         sys.exit(1)
-    model = PowerLayerModel(model_path=model_path)
+    model = OrbitModel(model_path=model_path)
     model.load()
     print(f"  {G}✓ Model loaded{RST}")
 

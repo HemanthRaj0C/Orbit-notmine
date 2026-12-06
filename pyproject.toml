@@ -28,6 +28,12 @@ include = ["cli*", "collector*", "core*", "enforcer*", "evaluation*", "model*", 
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-ra"
+filterwarnings = [
+    # Show leaked SQLite connections etc. (they were silently ignored before).
+    "always::ResourceWarning",
+    # Third-party noise: joblib (not Orbit) loading the model under NumPy >= 2.5.
+    "ignore:Setting the shape on a NumPy array:DeprecationWarning:joblib",
+]
 markers = [
     "gtk: needs PyGObject + GTK 3 (skipped automatically when unavailable)",
     "systemd_user: needs a live systemd user session (deselect in CI with -m 'not systemd_user')",

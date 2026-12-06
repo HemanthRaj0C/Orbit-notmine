@@ -1,7 +1,7 @@
 """
 collector/monitor.py
 ────────────────────
-Main event-driven collector for PowerLayer.
+Main event-driven collector for Orbit.
 
 Architecture:
   ┌──────────────────────────────────────────────────────┐
@@ -89,7 +89,7 @@ _DEFAULTS = {
     "shadow_mode": True,
     "logging": {
         "level":    "INFO",
-        "log_file": "data/powerlayer.log",
+        "log_file": "data/runtime/orbit.log",
     },
 }
 
@@ -266,7 +266,7 @@ class Monitor:
         """Set up everything and enter the main loop (blocking)."""
         self._setup()
         self._register_signal_handlers()
-        logger.info("PowerLayer collector starting (shadow_mode=%s).", self._shadow_mode)
+        logger.info("Orbit collector starting (shadow_mode=%s).", self._shadow_mode)
         try:
             self._main_loop()
         finally:
@@ -580,7 +580,7 @@ def _setup_logging(level: str, log_file: str | None) -> None:
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="PowerLayer data collector")
+    parser = argparse.ArgumentParser(description="Orbit data collector")
     parser.add_argument(
         "--config", default=str(_PROJECT_ROOT / "config.yaml"),
         help="Path to config.yaml"

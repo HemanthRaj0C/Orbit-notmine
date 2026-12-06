@@ -22,6 +22,13 @@ Crash safety:
   applied and deleted after it is undone.  `reconcile()` (called at startup)
   and `cleanup_database()` (systemd ExecStopPost / `--cleanup`) undo whatever a
   previous run left behind — even after SIGKILL or a power cut.
+
+Audit trail (enforcer/audit.py):
+  The same transaction that persists a restriction opens its
+  `restriction_events` row; every release path closes it exactly once with
+  one reason (foreground, audio, fullscreen, mode_change, manual,
+  crash_cleanup, shutdown, unit_gone, policy).  Audit failures are logged and
+  never block a release.
 """
 
 from __future__ import annotations
@@ -36,8 +43,10 @@ from pathlib import Path
 from typing import Any
 
 from enforcer import systemd_scope
+from enforcer.audit import PowerSnapshot, RestrictionLog, cpu_usage_usec, unit_cgroups
 from enforcer.cgroup import CgroupEnforcer, pid_starttime, _find_user_cgroup
 from enforcer.network import NetworkEnforcer
+from storage.db import transaction
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +82,15 @@ class Enforcer:
         self._net = NetworkEnforcer(config)
         self._active: dict[str, Target] = {}      # app key → target currently throttled
         self._unthrottleable: dict[str, str] = {} # app key → reason (logged once)
+        regret_min = float(config.get("policy", {}).get("regret_window_minutes", 5))
+        self._audit = RestrictionLog(db_conn, regret_min * 60) if db_conn is not None else None
+        # app key → (restriction_events id, cpu usage_usec at apply, cgroup paths)
+        self._events: dict[str, tuple[int | None, int | None, list[str]]] = {}
+        self._shadow_events: dict[str, tuple[int | None, int | None, list[str]]] = {}
+
+    def set_regret_window(self, minutes: float) -> None:
+        if self._audit is not None:
+            self._audit.regret_window_s = float(minutes) * 60
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -93,8 +111,9 @@ class Enforcer:
         net = self._net.status()
         return {"cpu": cpu, "network": "ready" if net["ready"] else net["reason"]}
 
-    def teardown(self) -> None:
-        self.release_all()
+    def teardown(self, reason: str = "shutdown", snap: PowerSnapshot | None = None) -> None:
+        self.release_all(reason, snap)
+        self.shadow_release_all(reason, snap)
         self._net.teardown()
         if self._cpu_raw_ready:
             self._cpu.teardown()
@@ -112,7 +131,7 @@ class Enforcer:
                 "launch it via `uwsm app --`, `app2unit` or `systemd-run --user --scope` "
                 "to make it throttleable")
 
-    def throttle(self, target: Target) -> str | None:
+    def throttle(self, target: Target, snap: PowerSnapshot | None = None) -> str | None:
         """Apply a restriction. Returns the command string for the audit log, or None."""
         if target.key in self._active:
             return None
@@ -125,10 +144,16 @@ class Enforcer:
 
         cmds: list[str] = []
         applied_units: list[str] = []
+        event: list[int | None] = []      # filled by the first _persist (same transaction)
+        cg_paths: list[str] = []
+        cpu_start: int | None = None
         if target.units and self._systemd:
+            cg_paths = unit_cgroups(sorted(target.units), target.cgroups)
+            cpu_start = cpu_usage_usec(cg_paths) if cg_paths else None
             for unit in sorted(target.units):
                 row = f"unit:{unit}"
-                self._persist(row, "systemd", target, {"unit": unit, "props": None})
+                self._persist(row, "systemd", target, {"unit": unit, "props": None},
+                              open_event=None if event else (event, snap, "systemd"))
                 undo, cmd = systemd_scope.throttle_unit(unit, self._cpu_weight, self._io_weight)
                 if undo is None:
                     self._unpersist(row)
@@ -137,12 +162,14 @@ class Enforcer:
                 applied_units.append(unit)
                 cmds.append(cmd)
         elif self._cpu_raw_ready:
+            # Shared Orbit cgroup: no per-app CPU accounting (cpu_seconds stays NULL).
             for pid in target.pids:
                 start = pid_starttime(pid)
                 origin = _find_user_cgroup(pid)
                 row = f"pid:{pid}:{start}"
                 self._persist(row, "cgroup", target,
-                              {"pid": pid, "start": start, "origin": str(origin) if origin else None})
+                              {"pid": pid, "start": start, "origin": str(origin) if origin else None},
+                              open_event=None if event else (event, snap, "cgroup"))
                 cmd = self._cpu.throttle(pid, target.name)
                 if cmd:
                     cmds.append(cmd)
@@ -150,6 +177,8 @@ class Enforcer:
                     self._unpersist(row)
 
         if not cmds:
+            if event and event[0] is not None:
+                self._audit_call(self._audit.delete, event[0])
             return None
 
         net_cmd = self._net.throttle_app(target.key, target.cgroups)
@@ -160,9 +189,11 @@ class Enforcer:
 
         target.units = applied_units or target.units
         self._active[target.key] = target
+        self._events[target.key] = (event[0] if event else None, cpu_start, cg_paths)
         return " | ".join(cmds)
 
-    def release(self, key: str) -> bool:
+    def release(self, key: str, reason: str = "policy", snap: PowerSnapshot | None = None) -> bool:
+        """Undo the app's restriction. Its audit row is closed (once) with `reason`."""
         target = self._active.get(key)
         if target is None:
             return False
@@ -174,13 +205,53 @@ class Enforcer:
                 ok = False
         if ok:
             self._active.pop(key, None)
+            self._close_event(self._events.pop(key, None), reason, snap)
         return ok
 
-    def release_all(self) -> int:
+    def release_all(self, reason: str = "shutdown", snap: PowerSnapshot | None = None) -> int:
         n = 0
         for key in list(self._active):
-            n += int(self.release(key))
+            n += int(self.release(key, reason, snap))
         return n
+
+    # ── Shadow mode: audit rows for restrictions that WOULD have been applied ──
+
+    def shadow_throttle(self, target: Target, snap: PowerSnapshot | None = None) -> bool:
+        """
+        Record (only) a would-be restriction while in shadow mode; nothing on
+        the system is touched. Mirrors live mode: an app live mode could not
+        throttle gets no row. Returns True if a row is open for the app.
+        """
+        if target.key in self._shadow_events:
+            return True
+        if self._audit is None or self.can_throttle(target) is not None:
+            return False
+        kind = "systemd" if target.units and self._systemd else "cgroup"
+        cg_paths = unit_cgroups(sorted(target.units), target.cgroups) if kind == "systemd" else []
+        try:
+            with transaction(self._conn):
+                eid = self._audit.open(app_name=target.name, app_key=target.key,
+                                       units=sorted(target.units) if kind == "systemd" else [],
+                                       kind=kind, snap=snap, shadow=True)
+        except sqlite3.Error as exc:
+            logger.warning("Audit: could not record shadow restriction of %s: %s", target.name, exc)
+            return False
+        self._shadow_events[target.key] = (eid, cpu_usage_usec(cg_paths) if cg_paths else None,
+                                           cg_paths)
+        return True
+
+    def shadow_release(self, key: str, reason: str, snap: PowerSnapshot | None = None) -> bool:
+        ev = self._shadow_events.pop(key, None)
+        if ev is None:
+            return False
+        self._close_event(ev, reason, snap)
+        return True
+
+    def shadow_release_all(self, reason: str, snap: PowerSnapshot | None = None) -> int:
+        return sum(int(self.shadow_release(k, reason, snap)) for k in list(self._shadow_events))
+
+    def shadow_keys(self) -> list[str]:
+        return list(self._shadow_events)
 
     def throttled_keys(self) -> list[str]:
         return list(self._active)
@@ -207,6 +278,20 @@ class Enforcer:
                 done += 1
         if rows:
             logger.info("Recovered %d/%d leftover restrictions from a previous run.", done, len(rows))
+        # Close the audit rows a crashed run left open (live and shadow), except
+        # apps whose undo failed above: they are closed when a later try succeeds.
+        if self._audit is not None:
+            try:
+                still = {json.loads(u or "{}").get("key") for (u,) in self._conn.execute(
+                    "SELECT undo FROM active_restrictions").fetchall()}
+                keep = still | set(self._active) | set(self._shadow_events)
+                with transaction(self._conn):
+                    closed = self._audit.close_orphans("crash_cleanup", keep_keys=keep)
+                if closed:
+                    logger.info("Closed %d restriction audit row(s) left open by a previous run.",
+                                closed)
+            except (sqlite3.Error, ValueError) as exc:
+                logger.warning("Audit: crash cleanup of restriction_events failed: %s", exc)
         return done
 
     # ── Internals ─────────────────────────────────────────────────────────────
@@ -241,25 +326,62 @@ class Enforcer:
                 out.append((target, kind, data))
         return out
 
-    def _persist(self, row: str, kind: str, target: Target, undo: dict[str, Any]) -> None:
+    def _persist(self, row: str, kind: str, target: Target, undo: dict[str, Any],
+                 open_event: tuple[list, PowerSnapshot | None, str] | None = None) -> None:
+        """
+        Upsert an active_restrictions row. With `open_event=(out, snap, kind)`
+        the app's restriction_events row is inserted in the SAME transaction
+        and its id appended to `out`.
+        """
         if self._conn is None:
             return
         undo = {**undo, "key": target.key}
-        self._conn.execute(
-            """INSERT INTO active_restrictions (target, kind, app_name, applied_ts, undo)
-               VALUES (?, ?, ?, ?, ?)
-               ON CONFLICT(target) DO UPDATE SET undo = excluded.undo""",
-            (row, kind, target.name, int(time.time()), json.dumps(undo)),
-        )
-        if self._conn.in_transaction and self._conn.isolation_level is not None:
-            self._conn.commit()
+        with transaction(self._conn):
+            if open_event is not None and self._audit is not None:
+                out, snap, ev_kind = open_event
+                try:
+                    out.append(self._audit.open(
+                        app_name=target.name, app_key=target.key,
+                        units=sorted(target.units) if ev_kind == "systemd" else [],
+                        kind=ev_kind, snap=snap, shadow=False))
+                except sqlite3.Error as exc:      # the audit must never block the restriction's own bookkeeping
+                    logger.warning("Audit: could not record restriction of %s: %s", target.name, exc)
+                    out.append(None)
+            self._conn.execute(
+                """INSERT INTO active_restrictions (target, kind, app_name, applied_ts, undo)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(target) DO UPDATE SET undo = excluded.undo""",
+                (row, kind, target.name, int(time.time()), json.dumps(undo)),
+            )
+
+    def _close_event(self, ev: tuple[int | None, int | None, list[str]] | None, reason: str,
+                     snap: PowerSnapshot | None) -> None:
+        if ev is None or ev[0] is None or self._audit is None:
+            return
+        eid, cpu_start, cg_paths = ev
+        cpu_s = None
+        if cpu_start is not None and cg_paths:
+            end = cpu_usage_usec(cg_paths)
+            if end is not None and end >= cpu_start:
+                cpu_s = (end - cpu_start) / 1e6
+        try:
+            with transaction(self._conn):
+                self._audit.close(eid, reason, snap, cpu_s)
+        except (sqlite3.Error, ValueError) as exc:
+            logger.warning("Audit: could not close restriction event %s (%s): %s", eid, reason, exc)
+
+    def _audit_call(self, fn, *args) -> None:
+        try:
+            with transaction(self._conn):
+                fn(*args)
+        except sqlite3.Error as exc:
+            logger.warning("Audit: %s failed: %s", getattr(fn, "__name__", fn), exc)
 
     def _unpersist(self, row: str) -> None:
         if self._conn is None:
             return
-        self._conn.execute("DELETE FROM active_restrictions WHERE target = ?", (row,))
-        if self._conn.in_transaction and self._conn.isolation_level is not None:
-            self._conn.commit()
+        with transaction(self._conn):
+            self._conn.execute("DELETE FROM active_restrictions WHERE target = ?", (row,))
 
     def status(self) -> dict[str, Any]:
         return {

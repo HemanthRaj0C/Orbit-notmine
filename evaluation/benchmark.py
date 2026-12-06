@@ -56,7 +56,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from collector.battery import find_batteries, read_battery  # noqa: E402
-from core.paths import DAEMON_PID, DAEMON_UNIT              # noqa: E402
+from core.paths import DAEMON_PID, DAEMON_UNIT, is_daemon_cmdline  # noqa: E402
 _REPORT_PATH = _PROJECT_ROOT / "data" / "runtime" / "evaluation_report.md"
 _RESULTS_JSON = _PROJECT_ROOT / "data" / "runtime" / "benchmark_results.json"
 
@@ -173,6 +173,7 @@ def _get_throttle_stats(db_path: Path, since_ts: int) -> dict:
     """Return throttle event counts and top apps from the action_log."""
     if not db_path.exists():
         return {}
+    conn = None
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3)
         total = conn.execute(
@@ -201,11 +202,21 @@ def _get_throttle_stats(db_path: Path, since_ts: int) -> dict:
     except Exception as exc:
         logger.debug("DB query failed: %s", exc)
         return {}
+    finally:
+        if conn is not None:
+            conn.close()          # also on errors (was leaked before)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Report generator
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _fmt(value, spec: str = ".1f", missing: str = "?") -> str:
+    """Format a number, or `missing` when it is None / not a number (short phases)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return missing
+    return format(value, spec)
+
 
 def generate_report(
     baseline: Optional[dict],
@@ -232,9 +243,11 @@ def generate_report(
         if b and b > 0 and a is not None:
             improvement_pct = (b - a) / b * 100
             saved_pph = b - a
-            # Estimate extra runtime from full charge (100%)
-            extra_h = (100 / a - 100 / b) if (a > 0 and b > 0) else 0
-            extra_min = extra_h * 60
+            # Estimate extra runtime from full charge (100%). A measured drain of
+            # exactly 0 (short phase, 1 % capacity steps) has no finite runtime.
+            extra_min = (100 / a - 100 / b) * 60 if a > 0 else None
+            runtime_a = f"{100 / a:.1f}h" if a > 0 else "n/a (no measurable drain)"
+            extra_str = f"**+{extra_min:.0f} min**" if extra_min is not None else "n/a"
 
             lines += [
                 "## 🏆 Summary",
@@ -242,7 +255,7 @@ def generate_report(
                 f"| Metric | Baseline (no Orbit) | Active (Orbit ON) | Improvement |",
                 f"|--------|---------------------|-------------------|-------------|",
                 f"| Drain rate | **{b:.2f}% / hr** | **{a:.2f}% / hr** | **{improvement_pct:+.1f}%** |",
-                f"| Est. runtime (full charge) | {100/b:.1f}h | {100/a:.1f}h | **+{extra_min:.0f} min** |",
+                f"| Est. runtime (full charge) | {100/b:.1f}h | {runtime_a} | {extra_str} |",
             ]
 
             if baseline.get("drain_w") and active.get("drain_w"):
@@ -252,7 +265,10 @@ def generate_report(
                     f"| Avg power draw | {bw:.2f}W | {aw:.2f}W | **{(bw-aw)/bw*100:.1f}%** |"
                 )
 
-            lines += ["", f"**Battery life extended by approximately {extra_min:.0f} minutes per charge.**", ""]
+            if extra_min is not None:
+                lines += ["", f"**Battery life extended by approximately {extra_min:.0f} minutes per charge.**", ""]
+            else:
+                lines += ["", "**Phase B showed no measurable drain — run longer phases for a runtime estimate.**", ""]
         else:
             lines += [
                 "## ⚠ Summary",
@@ -276,13 +292,15 @@ def generate_report(
             continue
         pname = phase["phase"]
         lines += [f"### {pname}", ""]
+        dur = phase.get("duration_s")
         lines += [
-            f"- **Duration**: {phase.get('duration_s', '?')}s "
-            f"({phase.get('duration_s', 0)//60} min)",
-            f"- **Start battery**: {phase.get('start_pct', '?'):.1f}%",
-            f"- **End battery**: {phase.get('end_pct', '?'):.1f}%",
-            f"- **Drain rate**: {phase.get('drain_rate_pct_per_hour', 0):.3f}% / hr",
-            f"- **Samples**: {phase.get('n_samples', 0)}",
+            f"- **Duration**: {_fmt(dur, 'd')}s "
+            f"({_fmt(dur // 60 if isinstance(dur, int) else None, 'd')} min)",
+            f"- **Start battery**: {_fmt(phase.get('start_pct'))}%",
+            f"- **End battery**: {_fmt(phase.get('end_pct'))}%",
+            f"- **Drain rate**: {_fmt(phase.get('drain_rate_pct_per_hour'), '.3f', 'not measured (too few samples)')}"
+            + ("% / hr" if isinstance(phase.get("drain_rate_pct_per_hour"), (int, float)) else ""),
+            f"- **Samples**: {phase.get('n_samples', len(phase.get('samples') or []))}",
         ]
         if phase.get("avg_power_w"):
             lines.append(f"- **Avg power**: {phase['avg_power_w']:.2f}W")
@@ -339,13 +357,22 @@ def _systemd_installed() -> bool:
         return False
 
 
+def _pid_cmdline(pid: int) -> list[str]:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
+    except OSError:
+        return []
+
+
 def _local_pid() -> Optional[int]:
+    """PID of the run_local.sh daemon, only if that PID really runs an Orbit daemon
+    (orbit_daemon.py or the old powerlayer_daemon.py), never a recycled PID."""
     try:
         pid = int(DAEMON_PID.read_text().strip())
         os.kill(pid, 0)
-        return pid
     except Exception:
         return None
+    return pid if is_daemon_cmdline(_pid_cmdline(pid)) else None
 
 
 def _daemon_running() -> bool:
@@ -467,7 +494,7 @@ def main(argv: list[str] | None = None) -> None:
     # Dynamically select db path if default is used and systemd is installed
     if args.db == str(_PROJECT_ROOT / "data" / "runtime" / "sandbox.db"):
         if _systemd_installed():
-            db_path = _PROJECT_ROOT / "data" / "runtime" / "powerlayer.db"
+            db_path = _PROJECT_ROOT / "data" / "runtime" / "orbit.db"
             logger.info("Systemd service detected. Benchmarking on production DB: %s", db_path)
         else:
             logger.info("Local environment detected. Benchmarking on test DB: %s", db_path)
@@ -496,7 +523,7 @@ def main(argv: list[str] | None = None) -> None:
             logger.error("%s", exc)
             _daemon_start()
             sys.exit(1)
-        logger.info("Phase A done. Drain: %.3f%%/hr", baseline_result.get("drain_rate_pct_per_hour", 0))
+        logger.info("Phase A done. Drain: %s%%/hr", _fmt(baseline_result.get("drain_rate_pct_per_hour"), ".3f"))
 
     # ── Phase B: Active ────────────────────────────────────────────────────────
     logger.info("=" * 60)
@@ -521,7 +548,7 @@ def main(argv: list[str] | None = None) -> None:
     except ChargerConnected as exc:
         logger.error("%s", exc)
         sys.exit(1)
-    logger.info("Phase B done. Drain: %.3f%%/hr", active_result.get("drain_rate_pct_per_hour", 0))
+    logger.info("Phase B done. Drain: %s%%/hr", _fmt(active_result.get("drain_rate_pct_per_hour"), ".3f"))
 
     # ── Throttle stats from DB ────────────────────────────────────────────────
     throttle_stats = _get_throttle_stats(db_path, since_ts)

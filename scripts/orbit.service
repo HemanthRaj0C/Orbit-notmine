@@ -14,11 +14,14 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-ExecStart=@@PYTHON@@ @@PROJECT_ROOT@@/tools/powerlayer_daemon.py --db @@PROJECT_ROOT@@/data/runtime/powerlayer.db
+ExecStart=@@PYTHON@@ @@PROJECT_ROOT@@/tools/orbit_daemon.py --db @@PROJECT_ROOT@@/data/runtime/orbit.db
 # Safety net: undo any restriction even if the daemon was SIGKILLed / crashed.
-ExecStopPost=@@PYTHON@@ @@PROJECT_ROOT@@/tools/powerlayer_daemon.py --cleanup --db @@PROJECT_ROOT@@/data/runtime/powerlayer.db
+ExecStopPost=@@PYTHON@@ @@PROJECT_ROOT@@/tools/orbit_daemon.py --cleanup --db @@PROJECT_ROOT@@/data/runtime/orbit.db
 Restart=on-failure
 RestartSec=10
+# 2 = invalid config.yaml, 3 = database schema problem: restarting can't fix
+# either (see `journalctl --user -u orbit`).
+RestartPreventExitStatus=2 3
 TimeoutStopSec=20
 # A battery saver should itself be light.
 Nice=5

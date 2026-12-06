@@ -1,7 +1,7 @@
 """
 tools/seed_demo_db.py
 ─────────────────────
-Seeds the powerlayer DB with realistic demo data so the CLI commands
+Seeds an Orbit DB with realistic demo data so the CLI commands
 show meaningful output immediately.
 
 What it inserts:
@@ -160,11 +160,10 @@ if __name__ == "__main__":
     target_db = Path(args.db)
     target_db.parent.mkdir(parents=True, exist_ok=True)
 
-    # Initialize schema
-    schema_path = _ROOT / "storage" / "schema.sql"
-    conn = sqlite3.connect(str(target_db))
-    conn.executescript(schema_path.read_text())
-    conn.commit()
+    # Create / migrate the schema exactly like the daemon does (storage/migrations).
+    from storage.db import get_connection
+    conn = get_connection(target_db)
+    conn.isolation_level = ""          # seed() relies on implicit transactions + commit()
     print(f"Initialized database with schema at {target_db}")
 
     seed(conn)

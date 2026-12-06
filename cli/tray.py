@@ -38,27 +38,31 @@ from core.paths import DAEMON_PID, DAEMON_UNIT, PROJECT_ROOT, resolve  # noqa: E
 from core.state import effective_shadow, read_state, write_state      # noqa: E402
 
 _LOG_DIR      = _PROJECT_ROOT / "data" / "runtime"
-_LOG_DIR.mkdir(parents=True, exist_ok=True)
 _DEBUG_LOG    = _LOG_DIR / "tray_debug.log"
 
-# ── Configure Logging ──────────────────────────────────────────────────────────
+# ── Logging ────────────────────────────────────────────────────────────────────
+# Handlers (data/runtime/tray_debug.log + stderr) are attached by
+# _setup_logging() when the tray actually starts, so importing this module
+# (tests, tray_view) creates no files or directories.
 logger = logging.getLogger("orbit_tray")
 logger.setLevel(logging.DEBUG)
 
-# File handler (writes detailed diagnostic log)
-import logging.handlers  # noqa: E402
-file_handler = logging.handlers.RotatingFileHandler(_DEBUG_LOG, maxBytes=1_000_000,
-                                                    backupCount=2, encoding="utf-8")
-file_handler.setLevel(logging.DEBUG)
-file_formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-file_handler.setFormatter(file_formatter)
-logger.addHandler(file_handler)
 
-# Console handler
-console_handler = logging.StreamHandler(sys.stderr)
-console_handler.setLevel(logging.INFO)
-console_handler.setFormatter(file_formatter)
-logger.addHandler(console_handler)
+def _setup_logging() -> None:
+    import logging.handlers
+    if any(getattr(h, "_orbit_tray", False) for h in logger.handlers):
+        return
+    _LOG_DIR.mkdir(parents=True, exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+    file_handler = logging.handlers.RotatingFileHandler(_DEBUG_LOG, maxBytes=1_000_000,
+                                                        backupCount=2, encoding="utf-8")
+    file_handler.setLevel(logging.DEBUG)
+    console_handler = logging.StreamHandler(sys.stderr)
+    console_handler.setLevel(logging.INFO)
+    for h in (file_handler, console_handler):
+        h.setFormatter(fmt)
+        h._orbit_tray = True          # type: ignore[attr-defined]
+        logger.addHandler(h)
 
 
 # ── Icon configuration ─────────────────────────────────────────────────────────
@@ -189,6 +193,9 @@ def _choose_backend() -> str:
 # Pure view logic: daemon status → what the tray shows (no GTK needed)
 # ─────────────────────────────────────────────────────────────────────────────
 
+CONFIG_ERROR_NOTE = "config error — using previous config"
+
+
 class TrayView(NamedTuple):
     icon: str            # logical icon name (_ICON_*), before the theme fallback
     headline: str        # first menu line, indicator title
@@ -232,6 +239,9 @@ def tray_view(status: dict, mode: str) -> TrayView:
     else:
         n = st["active_procs"]
         apps = f"Monitoring {n} app{'s' if n != 1 else ''}  ·  none slowed"
+    if st["running"] and st.get("config_error"):
+        # The daemon rejected an edited config.yaml and kept the previous one.
+        headline = f"{headline}  ·  {CONFIG_ERROR_NOTE}"
     return TrayView(icon, headline, bat_str, apps)
 
 
@@ -438,6 +448,12 @@ class StatusReader(threading.Thread):
                 active = conn.execute(
                     "SELECT COUNT(DISTINCT app_name) FROM events WHERE timestamp > ?",
                     (int(time.time()) - 120,)).fetchone()[0]
+                try:     # column added by migration 002 (a not-yet-migrated DB lacks it)
+                    cfg_err = conn.execute(
+                        "SELECT config_error FROM daemon_health WHERE id = 1").fetchone()
+                    cfg_err = cfg_err[0] if cfg_err else None
+                except sqlite3.Error:
+                    cfg_err = None
             finally:
                 conn.close()
             running = False
@@ -457,6 +473,7 @@ class StatusReader(threading.Thread):
                     "active_procs":   active,
                     "throttled_apps": throttled,
                     "total_actions":  total,
+                    "config_error":   cfg_err if running else None,
                 }
         except Exception as exc:
             logger.debug("StatusReader poll error: %s", exc)
@@ -782,6 +799,7 @@ def main() -> None:
                     help="Path to the Orbit SQLite database")
     args = ap.parse_args()
 
+    _setup_logging()
     _log_system_diagnostics()
 
     app = OrbitTrayApp(args.db)

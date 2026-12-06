@@ -25,7 +25,8 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT))
 
-from cli.commands import cmd_status, cmd_explain, cmd_override, cmd_report, cmd_mode, cmd_purge
+from cli.commands import (cmd_status, cmd_explain, cmd_override, cmd_report, cmd_mode, cmd_purge,
+                          cmd_history)
 
 
 DEFAULT_DB = _ROOT / "data" / "runtime" / "sandbox.db"
@@ -45,6 +46,8 @@ Examples:
   orbit override dropbox --reset
   orbit report
   orbit report --hours 48
+  orbit history
+  orbit history zen --limit 50
         """,
     )
 
@@ -114,6 +117,13 @@ Examples:
         help="Time window to summarise (default: 24h)",
     )
 
+    # ── history ───────────────────────────────────────────────────────────────
+    p_hist = sub.add_parser("history", help="Restriction history: when each app was slowed, "
+                                            "for how long, and why it was released")
+    p_hist.add_argument("app", nargs="?", default=None, metavar="APP_NAME",
+                        help="only this app (case-insensitive)")
+    p_hist.add_argument("--limit", type=int, default=20, help="Max rows (default: 20)")
+
     # ── mode ──────────────────────────────────────────────────────────────────
     p_mode = sub.add_parser("mode", help="Show or set enforcement mode (shadow/live/pause/resume)")
     p_mode.add_argument("mode", nargs="?", choices=["shadow", "live", "pause", "resume"])
@@ -162,6 +172,8 @@ def main(argv: list[str] | None = None) -> None:
         cmd_override(db, app_name=args.app, mode=args.mode)
     elif args.command == "report":
         cmd_report(db, hours=args.hours)
+    elif args.command == "history":
+        cmd_history(db, app_name=args.app, limit=args.limit)
     elif args.command == "mode":
         cmd_mode(args.mode)
     elif args.command == "purge":
