@@ -36,8 +36,12 @@ ROOT = Path(__file__).resolve().parent.parent
 
 @pytest.fixture(autouse=True)
 def fresh_platform(monkeypatch):
-    """Every test starts (and ends) without a cached Platform or override."""
-    monkeypatch.delenv("ORBIT_PLATFORM", raising=False)
+    """Every test starts (and ends) without a cached Platform or override (on Windows: pinned
+    to the Linux platform, like the rest of the pre-G4 suite; see tests/conftest.py)."""
+    if sys.platform == "win32":
+        monkeypatch.setenv("ORBIT_PLATFORM", "linux")
+    else:
+        monkeypatch.delenv("ORBIT_PLATFORM", raising=False)
     orbit_platform._reset_cache()
     yield
     orbit_platform._reset_cache()
@@ -57,6 +61,7 @@ def test_reset_cache_builds_a_new_instance():
 
 
 def test_detect_from_sys_platform(monkeypatch):
+    monkeypatch.delenv("ORBIT_PLATFORM", raising=False)
     monkeypatch.setattr(sys, "platform", "win32")
     assert orbit_platform.detect() == "windows"
     monkeypatch.setattr(sys, "platform", "linux")
@@ -81,15 +86,24 @@ def test_orbit_platform_env_override_rejects_unknown(monkeypatch):
         get_platform()
 
 
-def test_windows_stub_raises_a_clear_error(monkeypatch):
+def test_windows_platform_builds_on_any_os(monkeypatch):
+    """G4: the Windows platform replaces the stub; building it touches no Win32 API."""
     monkeypatch.setenv("ORBIT_PLATFORM", "windows")
-    with pytest.raises(NotImplementedError, match="Windows support: Group 4"):
+    P = get_platform()
+    assert P.name == "windows" and P.watch_stop is not None and P.request_stop is not None
+
+
+def test_a_failed_platform_build_is_not_cached(monkeypatch):
+    from orbit_platform import windows
+    monkeypatch.setattr(windows, "build", MagicMock(side_effect=NotImplementedError("nope")))
+    monkeypatch.setenv("ORBIT_PLATFORM", "windows")
+    with pytest.raises(NotImplementedError, match="nope"):
         get_platform()
-    # a failed build is not cached
     monkeypatch.setenv("ORBIT_PLATFORM", "linux")
     assert get_platform().name == "linux"
 
 
+@pytest.mark.linux_only("the Linux bundle incl. its flock lock (fcntl); Windows: test_windows_platform.py")
 def test_platform_bundle_fields_satisfy_the_protocols(tmp_path):
     P = get_platform()
     assert isinstance(P.new_process_source(), base.ProcessSource)
@@ -204,6 +218,7 @@ def test_process_sources_do_not_share_io_counters():
     assert P.new_process_source() is not P.new_process_source()
 
 
+@pytest.mark.linux_only("flock (fcntl); the Windows mutex lock is tested in tests/test_windows_platform.py")
 def test_flock_instance_lock(tmp_path):
     from orbit_platform.linux.lock import FlockInstanceLock
     a, b = FlockInstanceLock(tmp_path / "d.pid"), FlockInstanceLock(tmp_path / "d.pid")
@@ -251,7 +266,7 @@ def test_tray_and_benchmark_use_the_service_host():
     P = get_platform()
     with patch.object(orbit_platform, "_cached", P.__class__(**{**P.__dict__, "service_host": host})):
         assert benchmark._systemd_active() is True and benchmark._systemd_installed() is False
-        src = (ROOT / "cli" / "tray.py").read_text()
+        src = (ROOT / "cli" / "tray.py").read_text(encoding="utf-8")
         assert "service_host.is_active(unit, timeout=3)" in src
     host.is_active.assert_called_once_with("orbit.service", timeout=5)
     host.is_installed.assert_called_once_with("orbit.service", timeout=5)
@@ -371,7 +386,10 @@ def test_status_keeps_old_lines_and_adds_the_capability_block(tmp_path, caps):
 
 def test_status_capability_block_survives_a_platform_error(tmp_path, monkeypatch):
     from cli import commands
+    from orbit_platform import windows
     db = _db_with_health(tmp_path / "o.db", _HEALTH_CAPS)
+    monkeypatch.setattr(windows, "build",
+                        MagicMock(side_effect=NotImplementedError("Windows support: Group 4")))
     monkeypatch.setenv("ORBIT_PLATFORM", "windows")
     out = _run(commands.cmd_status, db, limit=5)
     assert "(unavailable: Windows support: Group 4)" in out
@@ -394,7 +412,7 @@ def test_context_lists_capabilities(tmp_path):
 
 
 def test_run_local_has_a_context_shortcut():
-    src = (ROOT / "run_local.sh").read_text()
+    src = (ROOT / "run_local.sh").read_text(encoding="utf-8")
     assert 'cli/__init__.py" --db "$PROJECT_ROOT/data/runtime/sandbox.db" context' in src
     assert "    context  " in src.split("usage() {")[1].split("\n}\n")[0]
 
@@ -402,7 +420,7 @@ def test_run_local_has_a_context_shortcut():
 # ── The daemon goes through the platform ──────────────────────────────────────
 
 def test_daemon_module_has_no_os_specific_imports():
-    tree = ast.parse((ROOT / "core" / "daemon.py").read_text())
+    tree = ast.parse((ROOT / "core" / "daemon.py").read_text(encoding="utf-8"))
     top = set()
     for node in tree.body:                      # module level only (TYPE_CHECKING excluded)
         if isinstance(node, ast.Import):
@@ -472,6 +490,7 @@ def test_daemon_uses_the_platform_sources(tmp_path, monkeypatch):
 
 # ── Portable signals ──────────────────────────────────────────────────────────
 
+@pytest.mark.linux_only("SIGHUP exists only on POSIX")
 def test_stop_signals_on_linux_keep_the_old_set_and_order():
     from core.daemon import stop_signals
     assert stop_signals()[:3] == [signal.SIGTERM, signal.SIGINT, signal.SIGHUP]
@@ -480,14 +499,15 @@ def test_stop_signals_on_linux_keep_the_old_set_and_order():
 
 def test_stop_signals_without_sighup(monkeypatch):
     from core.daemon import stop_signals
-    monkeypatch.delattr(signal, "SIGHUP")
+    monkeypatch.delattr(signal, "SIGHUP", raising=False)        # (Windows has none)
     monkeypatch.setattr(signal, "SIGBREAK", 21, raising=False)
     assert stop_signals() == [signal.SIGTERM, signal.SIGINT, 21]
 
 
 def test_install_signal_handlers_without_sighup(monkeypatch):
     from core.daemon import OrbitDaemon
-    monkeypatch.delattr(signal, "SIGHUP")
+    monkeypatch.delattr(signal, "SIGHUP", raising=False)        # (Windows has none)
+    monkeypatch.delattr(signal, "SIGBREAK", raising=False)      # (Windows only)
     seen = []
     monkeypatch.setattr(signal, "signal", lambda sig, fn: seen.append(sig))
     d = OrbitDaemon.__new__(OrbitDaemon)
@@ -531,6 +551,7 @@ def test_paths_module_on_patched_windows(monkeypatch, tmp_path):
     assert _fresh_paths_module().RUNTIME_DIR == tmp_path / "rt"
 
 
+@pytest.mark.linux_only("'/abs/x.db' is only an absolute path on POSIX")
 def test_paths_module_on_linux_is_unchanged(monkeypatch):
     monkeypatch.delenv("ORBIT_RUNTIME_DIR", raising=False)
     monkeypatch.setattr(sys, "platform", "linux")
@@ -565,19 +586,21 @@ _GUARD = textwrap.dedent("""
         importlib.import_module(mod)
     import orbit_platform
     assert orbit_platform.detect() == "windows"
-    try:
-        orbit_platform.get_platform()
-    except NotImplementedError as exc:
-        assert "Group 4" in str(exc)
-    else:
-        raise AssertionError("windows stub did not raise")
+    P = orbit_platform.get_platform()          # G4: the Windows platform, built without Linux code
+    assert P.name == "windows", P.name
     print("GUARD-OK")
 """)
 
 _SHARED = ["policy.engine", "policy.state_machine", "model.features", "model.base_model",
            "model.correction_layer", "storage.db", "storage.aggregator", "storage.migrations",
            "context.focus", "context.store", "core.config", "core.paths", "core.state",
-           "orbit_platform", "orbit_platform.base", "orbit_platform.windows"]
+           "orbit_platform", "orbit_platform.base", "orbit_platform.windows",
+           # G4: the enforcer facade + the Windows backend and adapters load no Linux module
+           "enforcer", "enforcer.ecoqos", "orbit_platform.windows.win32",
+           "orbit_platform.windows.audio", "orbit_platform.windows.sources",
+           "orbit_platform.windows.processes", "orbit_platform.windows.lock",
+           "orbit_platform.windows.service", "orbit_platform.windows.capabilities",
+           "orbit_platform.windows.enforcement"]
 
 
 _BLOCKED = ("fcntl", "termios", "pwd", "grp", "collector.desktop", "collector.proc_reader",
@@ -590,8 +613,9 @@ def _guard(modules: list[str], extra_path: Path | None = None,
     code = f"ROOT = {str(ROOT)!r}\nMODULES = {modules!r}\nBLOCKED = {blocked!r}\n" + _GUARD
     if extra_path is not None:
         code = f"import sys; sys.path.insert(0, {str(extra_path)!r})\n" + code
+    env = {k: v for k, v in os.environ.items() if k != "ORBIT_PLATFORM"}   # detect() must see win32
     return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
-                          timeout=120, cwd=str(ROOT))
+                          timeout=120, cwd=str(ROOT), env=env)
 
 
 def test_import_guard_shared_code_imports_nothing_os_specific():
@@ -602,7 +626,7 @@ def test_import_guard_shared_code_imports_nothing_os_specific():
 @pytest.mark.parametrize("body,blocked", [
     ("import fcntl\n", "fcntl"),
     ("from collector.desktop import Foreground\n", "collector.desktop"),
-    ("import enforcer\n", "enforcer.systemd_scope"),
+    ("from enforcer import systemd_scope\n", "enforcer.systemd_scope"),
     ("from orbit_platform.linux.lock import FlockInstanceLock\n", "orbit_platform.linux"),
 ])
 def test_import_guard_catches_a_violation(tmp_path, body, blocked):

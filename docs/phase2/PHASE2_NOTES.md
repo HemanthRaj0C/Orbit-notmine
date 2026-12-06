@@ -240,3 +240,61 @@ Not testable in containers: `install.sh` service setup (needs a systemd user ses
 - The CLI `current_context()` and `notify-send` are still Linux-direct.
 - The import guard only catches imports at module top level, not lazy imports inside functions.
 - Spec 2.1 wanted capabilities shown in the tray too; that was deferred, because the tray output had to stay unchanged.
+
+### G4: Windows (2026-12-06, branch `phase2/g4`, gate PASSED except the hardware-only items, left uncommitted for the user)
+
+Built and tested on a real Windows 11 machine. Progress log: `docs/phase2/G4_PROGRESS.md`.
+
+**What changed**
+- **`orbit_platform/windows/`:** every Protocol, with all Win32 calls behind small functions in `win32.py` (imports on Linux; tests mock it).
+  - Processes via psutil, current user only, `.exe` stripped, reused-PID parents ignored.
+  - Foreground via GetForegroundWindow, fullscreen via SHQueryUserNotificationState, idle via GetLastInputInfo (wraparound-safe).
+  - Audio: WASAPI sessions through plain ctypes COM (no pycaw / comtypes).
+  - Battery via GetSystemPowerStatus, psutil fallback; watts unavailable. Pressure: unavailable, with a reason (no PDH approximation).
+  - Single instance: a named mutex + PID file. Graceful stop: a named stop event per runtime dir (`orbit_daemon.py --stop`) and a console control handler.
+  - ServiceHost over Task Scheduler (`schtasks`, tasks "Orbit" and "Orbit Tray").
+  - Capabilities: io_throttle, net_limit, net_bytes and pressure are False with reasons; cpu_throttle is False with a reason while enforcement is disabled.
+- **`enforcer/ecoqos.py`: `EcoQoSEnforcer`** subclasses the Enforcer facade, so persistence, audit, shadow rows, release and reconcile are shared with Linux.
+  - Apply = EcoQoS (SetProcessInformation, execution-speed throttling) + BELOW_NORMAL, the priority lowered only from NORMAL / ABOVE_NORMAL.
+  - Row `win:<pid>:<creation time>` with the original priority and power-throttling state, written before the process is touched.
+  - Undo restores each setting only if it still has Orbit's value; reused or exited PIDs are never "restored".
+  - Never touched: HIGH / REALTIME, Windows shell/session processes (CRITICAL_NAMES), Orbit itself, pid ≤ 4.
+  - Behind `enforcer.windows.enabled` (default false). Undo and `--cleanup` work regardless of the switch.
+- **G3 leftovers:** Linux backend imports in `enforcer/__init__.py` are lazy (new backend hooks `_init_backends`, `_shadow_blocked`, `_shadow_kind`, `_cpu_now`); context pressure / network-online come from the platform on non-Linux (Linux path returns `{}`, unchanged); CLI `current_context()` goes through the platform; notifications on Windows use the tray balloon.
+- **Tray:** `PystrayTrayApp` in `cli/tray.py`, same `tray_view()`, same PNG icons. GTK path unchanged.
+- **Scripts:** `install.ps1` (venv, logon tasks with an HKCU Run fallback, `orbit.cmd` shim + user PATH, `-Uninstall` = stop, cleanup, remove) and `run_local.ps1` (setup, start, stop, restart, status, context, report, history, cleanup, test). No admin rights.
+- **Packaging / CI:** pystray + pillow with `sys_platform == "win32"` markers; `orbit_platform*` added to the pyproject package list (it was missing); `windows-latest` job (Python 3.12) in `tests.yml`.
+- **Tests:** `test_windows_platform.py` (46), `test_windows_enforcer.py` (26), and the tester's `test_g4_acceptance.py` (47). A `linux_only(reason)` marker; on Windows, `conftest.py` pins `ORBIT_PLATFORM=linux` for the pre-G4 suite so the Linux logic still runs there with its OS calls faked.
+
+**Bug found on the way**
+- On Windows `os.kill(pid, 0)` is not an existence check: signal 0 is CTRL_C_EVENT and hits the whole console group. That was the KeyboardInterrupt that aborted the first Windows test run. `cli/commands._pid_alive`, `cli/tray._pid_alive` and `evaluation/benchmark._local_pid` use `psutil.pid_exists` on win32. **Never use `os.kill(pid, 0)` on a Windows path.**
+
+**Evidence**
+- Windows, full suite: **574 passed, 100 skipped, 0 failed** (baseline before G4: 103 failed, 14 errors, then aborted). The 100 skips are Linux-only (bash, `/proc`, fcntl, cgroups, gi, Fedora DBs), each with a reason.
+- The Windows test files also pass with Win32 blocked (tester's plugin: `ctypes.WinDLL` raises, `sys.platform` = linux): they will run on the Linux CI jobs.
+- Linux replay (`tools/replay_decisions.py --compare`, this tree vs `01d91c5`, 3,839 decisions, 4 variants): **0 differences**. It ran on Windows through the Linux code paths with a shim, not natively on Linux.
+- EcoQoS on a dummy `python -c "while True: pass"`, read back with an independent ctypes reader: NORMAL, power 0/0 → BELOW_NORMAL, 1/1. Applying process hard-killed → still throttled → `--cleanup` → NORMAL, 0/0, row gone, event `crash_cleanup`. Graceful `--stop` → restored, event `shutdown`. A priority changed by the user after the throttle was left alone.
+- Shadow: a 4-minute run, 33 cycles, 0 errors; shell processes protected; a second instance refused by the mutex.
+- Mutations: 18 mutants, all caught by the combined suites.
+
+**Review fixes (by me)**
+- **Re-throttle overwrote the recorded original** (tester): after a failed or partial undo, throttling the same process again stored Orbit's own EcoQoS state as "original". `_apply_one` now keeps the original values from an existing row for the same `win:<pid>:<created>`.
+- **Non-OSError after apply was only half-contained** (tester): any exception after SetProcessInformation now undoes on the spot (the row stays for reconcile if that undo fails too).
+- **Live mode while enforcement is disabled recorded nothing** (implementer's open issue): the daemon now runs as shadow when the platform's enforcer is switched off (`_enforcement_off()`, always False on Linux), and logs why. Test added.
+
+**Known limits / follow-ups**
+- No ExecStopPost equivalent: leftovers are undone by the next start's reconcile, `run_local.ps1 stop` or uninstall.
+- `ServiceHost.is_active` parses the English "Running" status from `schtasks` (locale-dependent).
+- The benchmark can't find or stop a Windows daemon (`_pid_cmdline` reads `/proc`); it is Linux-only for now. If that changes, `os.kill(pid, 15)` there must become `--stop`.
+- `run_local.ps1 start` lowers the priority of the venv launcher only; the real daemon (its child) keeps Normal.
+- `install.ps1` rewrites the user PATH via `[Environment]::SetEnvironmentVariable`, which expands `%VAR%` entries permanently.
+- Windows names were added to `DEFAULT_WHITELIST` / `SESSION_ROOT_NAMES` (e.g. `explorer`, `svchost`); on Linux they only match processes with exactly those names.
+- `enforcer.windows.enabled` is read when the enforcer is built; changing it needs a daemon restart.
+- The upsert of `active_restrictions.undo` on conflict also exists on Linux (pre-G4); only the Windows path keeps the original now.
+
+**Still to do on the hardware (developer)**
+- 1-day shadow run on Windows.
+- Foreground while switching windows, idle, battery reading, tray icon and menu on the real taskbar.
+- Whether Task Manager labels the process "Efficiency mode" (it may expect the IDLE priority class as well).
+- `install.ps1` install and `-Uninstall` (does the logon task register without admin?).
+- The `windows-latest` CI run, and the Linux CI jobs on this branch.

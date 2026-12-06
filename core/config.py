@@ -55,6 +55,13 @@ DEFAULT_WHITELIST = [
     "gpg-agent", "sddm*", "gdm*", "lightdm*", "greetd", "uwsm*",
     # input methods / accessibility / power
     "tlp", "power-profiles-daemon", "thermald", "auto-cpufreq",
+    # Windows shell and session (process names without ".exe"; exact names only,
+    # so nothing on Linux matches them)
+    "explorer", "sihost", "ctfmon", "csrss", "winlogon", "wininit", "services", "lsass",
+    "svchost", "fontdrvhost", "audiodg", "conhost", "RuntimeBroker", "taskhostw", "dllhost",
+    "ShellExperienceHost", "StartMenuExperienceHost", "SearchHost", "SearchApp",
+    "TextInputHost", "LockApp", "LogonUI", "ApplicationFrameHost", "SecurityHealthSystray",
+    "Taskmgr", "OpenConsole", "WindowsTerminal",
 ]
 
 DEFAULTS: dict[str, Any] = {
@@ -106,6 +113,9 @@ DEFAULTS: dict[str, Any] = {
             "rate": "500kbit",
         },
         "network_throttle_rate": "500kbit",  # legacy key, used if network.rate missing
+        "windows": {
+            "enabled": False,             # EcoQoS + below-normal priority on Windows; off = observe only
+        },
     },
     "logging": {
         "level": "INFO",
@@ -320,6 +330,9 @@ SCHEMA: dict[str, Any] = {
             "rate": Str(pattern=_TC_RATE, hint="a tc rate like 500kbit or 2mbit"),
         },
         "network_throttle_rate": Str(pattern=_TC_RATE, hint="a tc rate like 500kbit or 2mbit"),
+        "windows": {
+            "enabled": Bool(),
+        },
     },
     "logging": {
         "level": Enum(_LOG_LEVELS, upper=True),
@@ -413,7 +426,7 @@ def load_config(path: Path | str = CONFIG_PATH) -> tuple[dict[str, Any], list[Pr
     user: dict[str, Any] = {}
     if path.exists():
         try:
-            user = yaml.safe_load(path.read_text()) or {}
+            user = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
             if not isinstance(user, dict):
                 problems.append(Problem(str(path), "the file is not a YAML mapping of sections"))
                 user = {}

@@ -71,6 +71,12 @@ enforcer:
   network:
     enabled: false                   # per-app bandwidth limit; needs ./install.sh --with-network
     rate: "500kbit"
+  windows:
+    # Windows only: lower idle background apps with EcoQoS ("Efficiency mode")
+    # + the below-normal priority class. Off by default: the daemon then only
+    # observes (shadow rows), whatever the mode. Every change is recorded first
+    # and undone on release, at startup and by `--cleanup`.
+    enabled: false
 
 # ── Logging ──────────────────────────────────────────────────
 logging:

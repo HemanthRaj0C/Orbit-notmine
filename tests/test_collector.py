@@ -11,6 +11,8 @@ Run with:  python -m pytest tests/test_collector.py -v
 
 from __future__ import annotations
 
+import pytest
+
 import time
 from pathlib import Path
 
@@ -104,6 +106,7 @@ def test_system_memory():
           f"{mem['available']//1024//1024} MB available")
 
 
+@pytest.mark.linux_only("DesktopProbe (Wayland/X11 idle providers) is the Linux idle source")
 def test_idle_detection_returns_int():
     """get_idle_ms() must return a non-negative integer."""
     idle_ms = get_idle_ms()

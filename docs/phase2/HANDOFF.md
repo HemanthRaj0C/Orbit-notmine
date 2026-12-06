@@ -16,7 +16,7 @@ These are copies. The originals live outside the repo, on the developer's Fedora
 | G1 Data layer (migrations, config validation, restriction audit, orbit.db) | merged |
 | G2 Signals, observe only (focus_events, context_samples, PSI, `orbit context`) | merged; DB schema v3 |
 | G3 Platform abstraction (`orbit_platform/`, Linux adapters, capabilities) | merged; 551 tests pass |
-| **G4 Windows** | **next, to be done on Windows** |
+| **G4 Windows** | **built on branch `phase2/g4` (uncommitted); hardware checks pending, see PHASE2_NOTES.md §5 G4** |
 | G5 Safety + optimization | after G4 (can run on Linux) |
 | G6 Intelligence (retrain on real data) | needs about 2 weeks of shadow data, collected on Fedora since 2026-12-05 |
 | G7 Dashboard + evaluation | last |

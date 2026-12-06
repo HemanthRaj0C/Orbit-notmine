@@ -124,7 +124,10 @@ def test_tray_view_does_not_mutate_status():
 
 # ── bootstrap.sh ──────────────────────────────────────────────────────────────
 
-needs_bash = pytest.mark.skipif(BASH is None, reason="bash not available")
+def needs_bash(fn):
+    """bash + the Linux bootstrap script (on Windows `bash` may even be WSL's launcher)."""
+    fn = pytest.mark.skipif(BASH is None, reason="bash not available")(fn)
+    return pytest.mark.linux_only("scripts/bootstrap.sh is Linux-only")(fn)
 
 
 def _detect(tmp_path: Path, env_extra: dict[str, str], path: str | None = None) -> dict[str, str]:

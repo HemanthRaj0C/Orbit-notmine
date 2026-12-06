@@ -64,7 +64,7 @@ def test_moved_code_is_identical_to_main(old_cls, old_fn, new_file, new_cls, new
     if old_src is None or "class InstanceLock" not in old_src:
         pytest.skip("git/main (pre-G3) not available")
     old = _norm(_find(ast.parse(old_src), old_cls, old_fn))
-    new = _norm(_find(ast.parse((ROOT / new_file).read_text()), new_cls, new_fn))
+    new = _norm(_find(ast.parse((ROOT / new_file).read_text(encoding="utf-8")), new_cls, new_fn))
     assert old == new
 
 
@@ -104,13 +104,19 @@ def test_platform_factories_run_once_per_daemon_not_per_cycle(tmp_path, monkeypa
 
 
 def test_unsupported_platform_fails_fast_without_creating_files(tmp_path):
-    """Review: ORBIT_PLATFORM=windows → clear message, exit 4, no log/lock/DB files."""
+    """Review: a platform without an implementation → clear message, exit 4, no log/lock/DB
+    files. (G4 implemented Windows, so the unsupported platform is simulated: build() raises.)"""
     import os, subprocess, sys
     from pathlib import Path
     root = Path(__file__).resolve().parent.parent
     env = dict(os.environ, ORBIT_PLATFORM="windows", ORBIT_RUNTIME_DIR=str(tmp_path))
-    r = subprocess.run([sys.executable, str(root / "tools" / "orbit_daemon.py"), "--once",
-                        "--db", str(tmp_path / "x.db")], env=env, capture_output=True, text=True,
+    code = (f"import sys, runpy; sys.path.insert(0, {str(root)!r})\n"
+            "import orbit_platform.windows as w\n"
+            "def build():\n    raise NotImplementedError('Windows support: test')\n"
+            "w.build = build\n"
+            f"sys.argv = ['orbit_daemon.py', '--once', '--db', {str(tmp_path / 'x.db')!r}]\n"
+            f"runpy.run_path({str(root / 'tools' / 'orbit_daemon.py')!r}, run_name='__main__')\n")
+    r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True,
                        timeout=60)
     assert r.returncode == 4, r.stderr
     assert "not supported yet" in r.stderr and "Traceback" not in r.stderr

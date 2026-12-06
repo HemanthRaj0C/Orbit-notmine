@@ -29,7 +29,10 @@ from cli.commands import (cmd_status, cmd_explain, cmd_override, cmd_report, cmd
                           cmd_history, cmd_context)
 
 
-DEFAULT_DB = _ROOT / "data" / "runtime" / "sandbox.db"
+from core.paths import resolve  # noqa: E402
+
+# <project>/data/runtime/sandbox.db; on Windows %LOCALAPPDATA%\Orbit\sandbox.db (core.paths.resolve)
+DEFAULT_DB = resolve("data/runtime/sandbox.db")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -166,6 +169,14 @@ Examples:
 
 
 def main(argv: list[str] | None = None) -> None:
+    if sys.platform == "win32":
+        # Piped / redirected output on Windows defaults to the ANSI code page,
+        # which can't encode the box-drawing and ✓/✗ characters.
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError):
+                pass
     parser = build_parser()
     args   = parser.parse_args(argv)
     db     = args.db

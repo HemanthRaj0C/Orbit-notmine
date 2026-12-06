@@ -54,6 +54,14 @@ def _open_db(db_path: Path) -> sqlite3.Connection:
 def _pid_alive(pid: int | None) -> bool:
     if not pid:
         return False
+    if sys.platform == "win32":
+        # Never os.kill(pid, 0) on Windows: signal 0 is CTRL_C_EVENT there and
+        # would interrupt every process on the console.
+        import psutil
+        try:
+            return psutil.pid_exists(int(pid))
+        except (ValueError, TypeError):
+            return False
     try:
         os.kill(int(pid), 0)
         return True
@@ -758,6 +766,14 @@ def _pct(v: float | None) -> str:
 def pressure_line(root: Path | None = None) -> str:
     """One line of system PSI (some, avg10) for `orbit status`."""
     from context.signals import CGROUP_ROOT, read_psi
+    if root is None:
+        from orbit_platform import get_platform
+        try:
+            P = get_platform()
+        except Exception:
+            P = None
+        if P is not None and P.name != "linux" and not P.pressure.available():
+            return dim(f"unavailable ({getattr(P.pressure, 'reason', 'no pressure source')})")
     psi = read_psi(CGROUP_ROOT if root is None else root)
     if all(psi[k] is None for k in ("psi_cpu_some_avg10", "psi_mem_some_avg10", "psi_io_some_avg10")):
         return dim("unavailable (kernel without PSI)")
@@ -831,16 +847,28 @@ def restricted_units(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
 def current_context(probe: Any = None) -> tuple[Any, str | None]:
     """Build a Context right now (the CLI's own view). Returns (ctx, idle note)."""
     import psutil
-    from collector.battery import read_battery
-    from collector.desktop import DesktopProbe
-    from collector.media import audio_pids
-    from context.signals import build_context, session_locked
-    probe = probe or DesktopProbe()
+    from context.signals import build_context, flatten_pressure, session_locked
+    from orbit_platform import get_platform
+    P = get_platform()
+    extra: dict[str, Any] = {}
+    if P.name == "linux":          # unchanged: the Linux collectors directly
+        from collector.battery import read_battery
+        from collector.desktop import DesktopProbe
+        from collector.media import audio_pids
+        probe = probe or DesktopProbe()
+    else:                          # everything through the platform (Windows)
+        read_battery = lambda: P.battery.read(P.battery.discover("auto"))      # noqa: E731
+        audio_pids = P.audio.playing_pids
+        probe = probe or P.new_desktop()
+        extra["pressure"] = flatten_pressure(P.pressure.read())
+        extra["online"] = P.net_online() if P.net_online else None
     fg = probe.foreground()
     fg_name = None
     if fg is not None:
         try:
             fg_name = psutil.Process(fg.pid).name()
+            if P.name != "linux" and fg_name.lower().endswith(".exe"):
+                fg_name = fg_name[:-4]        # the daemon's app names drop ".exe" too
         except (psutil.Error, OSError):
             fg_name = fg.app_class or f"pid {fg.pid}"
     idle = probe.idle_ms()
@@ -860,7 +888,7 @@ def current_context(probe: Any = None) -> tuple[Any, str | None]:
         playing = set()
     ctx = build_context(now=time.time(), battery=read_battery(), idle_ms=idle, fg_app=fg_name,
                         fullscreen=bool(fg and fg.fullscreen), audio_count=len(playing),
-                        locked=session_locked(names))
+                        locked=session_locked(names), **extra)
     return ctx, note
 
 

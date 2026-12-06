@@ -91,7 +91,7 @@ def test_v2_db_still_opens_with_the_pre_versioning_code_path(tmp_path):
     db = tmp_path / "v2.db"
     get_connection(db).close()
     old = sqlite3.connect(db, isolation_level=None)
-    old.executescript((ROOT / "storage" / "migrations" / "001_baseline.sql").read_text())
+    old.executescript((ROOT / "storage" / "migrations" / "001_baseline.sql").read_text(encoding="utf-8"))
     old.execute("""INSERT INTO daemon_health (id, pid, started_ts, last_cycle_ts, cycle, shadow_mode,
                        capabilities, throttled_apps, battery_pct, on_ac, errors, message)
                    VALUES (1, 1, 1, 1, 1, 1, '{}', '[]', 50, 0, 0, NULL)
@@ -186,6 +186,7 @@ def test_this_machines_config_still_starts_the_daemon():
 
 # ── Process matching ──────────────────────────────────────────────────────────
 
+@pytest.mark.linux_only("checks scripts/orbit-procs.sh (bash) against the Python rule")
 @pytest.mark.parametrize("argv, expected", [
     (["/usr/bin/grep", "powerlayer_daemon"], False),
     (["grep", "-f", "tools/orbit_daemon.py"], False),
@@ -205,6 +206,7 @@ def test_daemon_matching_rejects_lookalikes(argv, expected):
     assert (r.returncode == 0) is expected
 
 
+@pytest.mark.linux_only("/proc/<pid>/cmdline + scripts/orbit-procs.sh (bash)")
 def test_recycled_pid_running_something_else_is_not_a_daemon(tmp_path):
     """A stale daemon.pid whose PID now runs another python script must not be signalled."""
     from core.paths import is_daemon_cmdline
@@ -230,7 +232,7 @@ def test_recycled_pid_running_something_else_is_not_a_daemon(tmp_path):
 
 def test_every_release_reason_in_the_code_is_known():
     from enforcer.audit import RELEASE_REASONS, release_reason_for
-    src = "\n".join((ROOT / f).read_text() for f in
+    src = "\n".join((ROOT / f).read_text(encoding="utf-8") for f in
                     ("core/daemon.py", "enforcer/__init__.py", "tools/orbit_daemon.py"))
     used = set(re.findall(r'(?:release|release_all|shadow_release|shadow_release_all|teardown|'
                           r'close_orphans)\([^)]*?"([a-z_]+)"', src))

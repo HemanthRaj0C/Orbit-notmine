@@ -20,10 +20,16 @@ from __future__ import annotations
 from orbit_platform.base import Platform
 
 
+def _flock_instance_lock(pid_path):
+    # imported on first use: fcntl doesn't exist on Windows, where tests build
+    # this platform (ORBIT_PLATFORM=linux) to run the Linux logic with fakes
+    from orbit_platform.linux.lock import FlockInstanceLock
+    return FlockInstanceLock(pid_path)
+
+
 def build() -> Platform:
     from orbit_platform.linux import enforcement, sources
     from orbit_platform.linux.capabilities import linux_capabilities
-    from orbit_platform.linux.lock import FlockInstanceLock
     from orbit_platform.linux.processes import LinuxProcessSource
     from orbit_platform.linux.service import SystemdUserServiceHost
     return Platform(
@@ -34,7 +40,7 @@ def build() -> Platform:
         battery=sources.LinuxBatterySource(),
         pressure=sources.LinuxPressureSource(),
         new_enforcer=enforcement.new_enforcer,
-        new_instance_lock=FlockInstanceLock,
+        new_instance_lock=_flock_instance_lock,
         service_host=SystemdUserServiceHost(),
         cleanup_restrictions=enforcement.cleanup_restrictions,
         capabilities=linux_capabilities,

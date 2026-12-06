@@ -23,6 +23,13 @@ Crash safety:
   and `cleanup_database()` (systemd ExecStopPost / `--cleanup`) undo whatever a
   previous run left behind — even after SIGKILL or a power cut.
 
+Windows (enforcer/ecoqos.py): `EcoQoSEnforcer` subclasses this facade and
+reuses its persistence, audit, release, shadow and reconcile logic; it only
+replaces the backend hooks (_init_backends, setup, can_throttle, throttle,
+_undo, the shadow/CPU-accounting hooks). The Linux backend modules
+(systemd_scope, cgroup, network) are imported lazily, so importing this
+package on Windows loads none of them.
+
 Audit trail (enforcer/audit.py):
   The same transaction that persists a restriction opens its
   `restriction_events` row; every release path closes it exactly once with
@@ -41,10 +48,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from enforcer import systemd_scope
 from enforcer.audit import PowerSnapshot, RestrictionLog, cpu_usage_usec, unit_cgroups
-from enforcer.cgroup import CgroupEnforcer, pid_starttime, _find_user_cgroup
-from enforcer.network import NetworkEnforcer
 from orbit_platform.base import Target  # noqa: F401  (re-exported: enforcer.Target)
 from storage.db import transaction
 
@@ -52,24 +56,15 @@ logger = logging.getLogger(__name__)
 
 
 def _user_cgroup_root() -> str:
-    uid = os.getuid()
+    uid = os.getuid() if hasattr(os, "getuid") else 0     # (no uids on Windows: tests only)
     return (f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/"
             f"app.slice/orbit-throttle.scope" if uid else "/sys/fs/cgroup/orbit")
 
 
 class Enforcer:
     def __init__(self, config: dict[str, Any], db_conn: sqlite3.Connection | None = None) -> None:
-        ecfg = config.get("enforcer", {})
-        self._cpu_weight = int(ecfg.get("cpu_throttle_weight", 20))
-        self._io_weight = int(ecfg.get("io_throttle_weight", 20))
-        root = ecfg.get("cgroup_root", "auto")
-        cg_cfg = {"enforcer": {"cgroup_root": _user_cgroup_root() if root in (None, "auto") else root,
-                               "cpu_throttle_weight": self._cpu_weight}}
         self._conn = db_conn
-        self._systemd = False
-        self._cpu = CgroupEnforcer(cg_cfg)
-        self._cpu_raw_ready = False
-        self._net = NetworkEnforcer(config)
+        self._init_backends(config)
         self._active: dict[str, Target] = {}      # app key → target currently throttled
         self._unthrottleable: dict[str, str] = {} # app key → reason (logged once)
         regret_min = float(config.get("policy", {}).get("regret_window_minutes", 5))
@@ -78,6 +73,21 @@ class Enforcer:
         self._events: dict[str, tuple[int | None, int | None, list[str]]] = {}
         self._shadow_events: dict[str, tuple[int | None, int | None, list[str]]] = {}
 
+    def _init_backends(self, config: dict[str, Any]) -> None:
+        """Linux: systemd user units, raw cgroup fallback, optional network helper."""
+        from enforcer.cgroup import CgroupEnforcer
+        from enforcer.network import NetworkEnforcer
+        ecfg = config.get("enforcer", {})
+        self._cpu_weight = int(ecfg.get("cpu_throttle_weight", 20))
+        self._io_weight = int(ecfg.get("io_throttle_weight", 20))
+        root = ecfg.get("cgroup_root", "auto")
+        cg_cfg = {"enforcer": {"cgroup_root": _user_cgroup_root() if root in (None, "auto") else root,
+                               "cpu_throttle_weight": self._cpu_weight}}
+        self._systemd = False
+        self._cpu = CgroupEnforcer(cg_cfg)
+        self._cpu_raw_ready = False
+        self._net = NetworkEnforcer(config)
+
     def set_regret_window(self, minutes: float) -> None:
         if self._audit is not None:
             self._audit.regret_window_s = float(minutes) * 60
@@ -85,6 +95,7 @@ class Enforcer:
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
     def setup(self, net_iface: str | None = None) -> dict[str, Any]:
+        from enforcer import systemd_scope
         self._systemd = systemd_scope.available()
         # The raw cgroup backend is only useful when we can actually move
         # processes (root, or a delegated subtree on non-systemd systems).
@@ -123,6 +134,8 @@ class Enforcer:
 
     def throttle(self, target: Target, snap: PowerSnapshot | None = None) -> str | None:
         """Apply a restriction. Returns the command string for the audit log, or None."""
+        from enforcer import systemd_scope
+        from enforcer.cgroup import _find_user_cgroup, pid_starttime
         if target.key in self._active:
             return None
         reason = self.can_throttle(target)
@@ -214,21 +227,35 @@ class Enforcer:
         """
         if target.key in self._shadow_events:
             return True
-        if self._audit is None or self.can_throttle(target) is not None:
+        if self._audit is None or self._shadow_blocked(target):
             return False
-        kind = "systemd" if target.units and self._systemd else "cgroup"
-        cg_paths = unit_cgroups(sorted(target.units), target.cgroups) if kind == "systemd" else []
+        kind, units, cg_paths = self._shadow_kind(target)
         try:
             with transaction(self._conn):
                 eid = self._audit.open(app_name=target.name, app_key=target.key,
-                                       units=sorted(target.units) if kind == "systemd" else [],
-                                       kind=kind, snap=snap, shadow=True)
+                                       units=units, kind=kind, snap=snap, shadow=True)
         except sqlite3.Error as exc:
             logger.warning("Audit: could not record shadow restriction of %s: %s", target.name, exc)
             return False
-        self._shadow_events[target.key] = (eid, cpu_usage_usec(cg_paths) if cg_paths else None,
+        self._shadow_events[target.key] = (eid, self._cpu_now(cg_paths) if cg_paths else None,
                                            cg_paths)
         return True
+
+    # Backend hooks for shadow rows and CPU accounting (EcoQoSEnforcer overrides them).
+
+    def _shadow_blocked(self, target: Target) -> bool:
+        """True if live mode could not throttle this app (then shadow mode records nothing)."""
+        return self.can_throttle(target) is not None
+
+    def _shadow_kind(self, target: Target) -> tuple[str, list[str], list[str]]:
+        """(target_kind, units for the audit row, CPU-accounting ids) of a would-be restriction."""
+        kind = "systemd" if target.units and self._systemd else "cgroup"
+        cg_paths = unit_cgroups(sorted(target.units), target.cgroups) if kind == "systemd" else []
+        return kind, sorted(target.units) if kind == "systemd" else [], cg_paths
+
+    def _cpu_now(self, ids: list[str]) -> int | None:
+        """CPU µs used so far by the restricted app (cgroup paths here); None = unknown."""
+        return cpu_usage_usec(ids)
 
     def shadow_release(self, key: str, reason: str, snap: PowerSnapshot | None = None) -> bool:
         ev = self._shadow_events.pop(key, None)
@@ -287,6 +314,8 @@ class Enforcer:
     # ── Internals ─────────────────────────────────────────────────────────────
 
     def _undo(self, kind: str, data: dict[str, Any]) -> bool:
+        from enforcer import systemd_scope
+        from enforcer.cgroup import pid_starttime
         try:
             if kind == "systemd":
                 return systemd_scope.restore_unit(data["unit"], data.get("props"))
@@ -351,7 +380,7 @@ class Enforcer:
         eid, cpu_start, cg_paths = ev
         cpu_s = None
         if cpu_start is not None and cg_paths:
-            end = cpu_usage_usec(cg_paths)
+            end = self._cpu_now(cg_paths)
             if end is not None and end >= cpu_start:
                 cpu_s = (end - cpu_start) / 1e6
         try:
@@ -383,6 +412,7 @@ class Enforcer:
 
 def cleanup_database(db_path: str | Path, config: dict[str, Any] | None = None) -> int:
     """Undo all persisted restrictions (used by ExecStopPost and `--cleanup`)."""
+    from enforcer import systemd_scope
     db_path = Path(db_path)
     if not db_path.exists():
         return 0

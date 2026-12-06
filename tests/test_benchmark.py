@@ -244,7 +244,7 @@ def test_main_report_only_writes_markdown_file(tmp_path):
     with patch.object(benchmark, "_RESULTS_JSON", results), \
          patch.object(benchmark, "_REPORT_PATH", report):
         benchmark.main(["--report-only"])
-    md = report.read_text()
+    md = report.read_text(encoding="utf-8")
     assert "### Phase A — Baseline (Orbit OFF)" in md and "### Phase B — Orbit Active" in md
     assert "**+25.0%**" in md
 

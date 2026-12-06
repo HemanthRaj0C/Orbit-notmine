@@ -11,6 +11,8 @@ Tests for the review-fix modules:
 
 from __future__ import annotations
 
+import pytest
+
 import json
 import os
 import sqlite3
@@ -202,6 +204,7 @@ def test_desktop_input_irq_idle_detector_counts_time_since_the_last_counter(tmp_
     assert idle({}) is None            # no input IRQs → unknown
 
 
+@pytest.mark.linux_only("compositor sockets in $XDG_RUNTIME_DIR (collector/desktop.py is the Linux desktop probe)")
 def test_desktop_compositor_sockets_are_discovered_without_session_env_systemd(tmp_path):
     """desktop: compositor sockets are discovered without session env (systemd service case)"""
     d = str(tmp_path)
@@ -413,6 +416,7 @@ def test_daemon_app_categories():
     assert app_category("dropbox") == "cloud_sync" and app_category("vesktop") == "communication"
 
 
+@pytest.mark.linux_only("the Linux instance lock is flock (fcntl); Windows: tests/test_windows_platform.py")
 def test_daemon_single_instance_lock(tmp_path):
     """daemon: single-instance lock"""
     d = str(tmp_path)
@@ -499,6 +503,7 @@ def test_corrections_modes_are_case_insensitive_and_soft_factor_not_forced(tmp_p
 # ── Full daemon cycle on the real process table ───────────────────────────────
 
 
+@pytest.mark.linux_only("a real cycle of the Linux platform (process table, systemd probe, euid)")
 def test_daemon_real_cycle_writes_events_and_never_throttles_unknown_fg(tmp_path):
     """daemon: a real cycle runs, writes events + heartbeat, never throttles with unknown foreground"""
     from core.config import ConfigWatcher

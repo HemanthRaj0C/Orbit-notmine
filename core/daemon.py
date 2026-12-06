@@ -16,7 +16,8 @@ One cycle:
   7. run the aggregator once an hour
 
 Safety properties:
-  * single instance (flock); SIGTERM/SIGINT/SIGHUP → clean teardown
+  * single instance (flock / named mutex); SIGTERM/SIGINT/SIGHUP (Windows:
+    SIGINT/SIGBREAK, console control events, a named stop event) → clean teardown
   * restrictions are persisted before being applied and undone at startup
     (`reconcile`) and by `--cleanup` (systemd ExecStopPost)
   * unknown foreground / unknown context → never throttle
@@ -47,6 +48,7 @@ from typing import TYPE_CHECKING, Any
 
 from collector.appid import App, ProcInfo, app_of_pid, group_apps
 from context import Context, ContextLog, FocusTarget, FocusTracker, build_context, session_locked
+from context.signals import flatten_pressure
 from core.config import ConfigWatcher
 from core.paths import DAEMON_PID, MODEL_PATH, PROJECT_ROOT, RUNTIME_DIR, resolve
 from core.state import effective_shadow, read_state
@@ -204,6 +206,7 @@ class OrbitDaemon:
         self.interval_override = interval
         self.verbose = verbose
         self.stop_event = threading.Event()
+        self.stopped_event = threading.Event()     # set once teardown has finished
         # Everything OS-specific (collectors, enforcer, lock) comes from here.
         self.platform = platform or get_platform()
 
@@ -223,6 +226,13 @@ class OrbitDaemon:
         # restrictions live mode WOULD have applied (audit rows, shadow=1).
         self.shadow_sm = ThrottleStateMachine(pcfg["throttle_votes"], pcfg["release_votes"])
         self.enforcer = self.platform.new_enforcer(self.cfg, self.conn)
+        if not self.shadow and self._enforcement_off():
+            # Live mode with enforcement switched off would neither apply nor
+            # record anything: run as shadow so the would-be decisions are kept.
+            logger.warning("Live mode requested but enforcement is disabled in config.yaml "
+                           "(enforcer.windows.enabled: false): running in shadow mode.")
+            self.shadow = True
+            self.engine._shadow = True
         ccfg = self.cfg["collector"]
         # ForegroundSource (+ fullscreen on the Foreground it returns) and IdleSource
         self.probe = probe or self.platform.new_desktop(ccfg.get("foreground_provider", "auto"),
@@ -254,6 +264,14 @@ class OrbitDaemon:
             self.stop_event.set()
         for sig in stop_signals():
             signal.signal(sig, _stop)
+        # Platforms without POSIX signals for a background daemon (Windows: a
+        # named stop event + console close/logoff/shutdown events) hook in here.
+        watch = getattr(getattr(self, "platform", None), "watch_stop", None)
+        if watch is not None:
+            try:
+                watch(self.stop_event, DAEMON_PID, self.stopped_event)
+            except Exception as exc:
+                logger.warning("Could not install the platform stop handler: %s", exc)
 
     def setup(self) -> None:
         caps = self.enforcer.setup()
@@ -286,6 +304,7 @@ class OrbitDaemon:
             pass
         self.conn.close()
         logger.info("Orbit daemon stopped.")
+        self.stopped_event.set()
 
     def run(self) -> None:
         self.setup()
@@ -358,8 +377,19 @@ class OrbitDaemon:
             logging.getLogger().setLevel(getattr(logging, self.cfg["logging"]["level"], logging.INFO))
             self.corrector.invalidate()
 
+    def _enforcement_off(self) -> bool:
+        """True when the platform's enforcer is switched off by config (Windows:
+        enforcer.windows.enabled false). Linux has no such switch: always False."""
+        if self.platform.name == "linux":
+            return False
+        try:
+            return self.enforcer.capabilities().get("cpu") == "disabled"
+        except Exception:
+            return False
+
     def _apply_mode(self) -> None:
-        shadow = effective_shadow(self.cfg, read_state(), cli_default=self.cli_shadow)
+        shadow = (effective_shadow(self.cfg, read_state(), cli_default=self.cli_shadow)
+                  or self._enforcement_off())
         if shadow != self.shadow:
             logger.info("Mode changed: %s → %s", "shadow" if self.shadow else "live",
                         "shadow" if shadow else "live")
@@ -581,12 +611,30 @@ class OrbitDaemon:
             ctx = build_context(now=now, battery=bat, idle_ms=idle,
                                 fg_app=target.app_name if target else None,
                                 fullscreen=bool(target and target.fullscreen),
-                                audio_count=len(playing), locked=locked)
+                                audio_count=len(playing), locked=locked,
+                                **self._platform_signals())
             self.context = ctx
             return ctx, target, locked
         except Exception as exc:
             logger.warning("Context build failed (observation only): %s", exc)
             return None, None, False
+
+    def _platform_signals(self) -> dict[str, Any]:
+        """Linux: {} (context/signals reads /sys itself, unchanged). Elsewhere the
+        platform's PressureSource and network check replace those sysfs reads."""
+        if self.platform.name == "linux":
+            return {}
+        out: dict[str, Any] = {"pressure": flatten_pressure(None)}
+        try:
+            out["pressure"] = flatten_pressure(self.platform.pressure.read())
+        except Exception as exc:
+            logger.debug("Pressure read failed: %s", exc)
+        online = getattr(self.platform, "net_online", None)
+        try:
+            out["online"] = online() if online is not None else None
+        except Exception:
+            out["online"] = None
+        return out
 
     def _write_observations(self, ctx: Context | None, target: FocusTarget | None,
                             locked: bool) -> None:

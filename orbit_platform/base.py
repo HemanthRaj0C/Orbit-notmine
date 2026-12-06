@@ -200,6 +200,13 @@ class Platform:
       new_instance_lock(pid_path)          SingleInstance
       cleanup_restrictions(db_path, cfg)   undo restrictions a dead daemon left (→ count)
       capabilities(runtime_caps)           Capabilities from the daemon's health report
+
+    Optional (None where the OS has a better mechanism, e.g. POSIX signals on Linux):
+      watch_stop(stop_event, pid_path, done)  also set stop_event on an OS stop request
+                                              (Windows: named event + console control events)
+      request_stop(pid_path) -> bool          ask the daemon of that runtime dir to stop
+      net_online() -> bool | None             any real network interface up (None = unknown);
+                                              None here = context/signals reads /sys/class/net
     """
     name: str
     new_process_source: Callable[[], ProcessSource]
@@ -212,3 +219,6 @@ class Platform:
     service_host: ServiceHost
     cleanup_restrictions: Callable[[Path, dict[str, Any] | None], int]
     capabilities: Callable[..., Capabilities]
+    watch_stop: Callable[..., Any] | None = None
+    request_stop: Callable[[Path], bool] | None = None
+    net_online: Callable[[], bool | None] | None = None

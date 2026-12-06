@@ -31,7 +31,7 @@ from storage import migrations as M
 from storage.db import MigrationError, SchemaTooNewError, get_connection, schema_version
 
 ROOT = Path(__file__).resolve().parent.parent
-BASELINE_SQL = (ROOT / "storage" / "migrations" / "001_baseline.sql").read_text()
+BASELINE_SQL = (ROOT / "storage" / "migrations" / "001_baseline.sql").read_text(encoding="utf-8")
 LATEST = M.latest_version()
 TABLES = ["events", "events_hourly", "user_corrections", "action_log",
           "active_restrictions", "daemon_health"]

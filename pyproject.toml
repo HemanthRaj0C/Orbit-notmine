@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "orbit"
 version = "1.0.0"
-description = "ML-based battery manager for Linux: learns which background apps can be throttled"
+description = "ML-based battery manager for Linux and Windows: learns which background apps can be throttled"
 readme = "README.md"
 requires-python = ">=3.10"
 # Mirrors requirements.txt — keep the two in sync.
@@ -16,13 +16,15 @@ dependencies = [
     "pyyaml>=6.0",
     "watchdog>=4.0",
     "joblib>=1.3",
+    'pystray>=0.19; sys_platform == "win32"',
+    'pillow>=10.0; sys_platform == "win32"',
 ]
 
 [project.optional-dependencies]
 dev = ["pytest", "pytest-cov"]
 
 [tool.setuptools.packages.find]
-include = ["cli*", "collector*", "context*", "core*", "enforcer*", "evaluation*", "model*", "policy*", "storage*", "tools*"]
+include = ["cli*", "collector*", "context*", "core*", "enforcer*", "evaluation*", "model*", "orbit_platform*", "policy*", "storage*", "tools*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -37,6 +39,8 @@ filterwarnings = [
 markers = [
     "gtk: needs PyGObject + GTK 3 (skipped automatically when unavailable)",
     "systemd_user: needs a live systemd user session (deselect in CI with -m 'not systemd_user')",
+    "linux_only(reason): Linux-only behaviour (bash, fcntl, /proc, /sys, POSIX signals, systemd); skipped on Windows",
+    "native_platform: on Windows, run with the real (Windows) platform instead of ORBIT_PLATFORM=linux",
 ]
 
 [tool.coverage.run]

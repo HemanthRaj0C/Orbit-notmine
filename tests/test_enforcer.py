@@ -91,6 +91,7 @@ def test_cgroup_throttle_skips_non_existent_pid(tmp_path):
     assert result is None, f"Expected None for non-existent PID, got {result}"
 
 
+@pytest.mark.linux_only("cgroup v2 backend reads /proc/<pid>")
 def test_cgroup_throttle_writes_pid_to_cgroup_procs_in_temp_dir(tmp_path):
     """cgroup: throttle writes PID to cgroup.procs in temp dir"""
     tmp = str(tmp_path)
@@ -110,6 +111,7 @@ def test_cgroup_throttle_writes_pid_to_cgroup_procs_in_temp_dir(tmp_path):
     assert pid in enf.throttled_pids
 
 
+@pytest.mark.linux_only("cgroup v2 backend reads /proc/<pid>")
 def test_cgroup_release_removes_pid_from_throttled_set(tmp_path):
     """cgroup: release removes PID from throttled set"""
     tmp = str(tmp_path)
@@ -144,6 +146,7 @@ def test_cgroup_status_dict_has_expected_keys():
         assert key in s, f"Missing key: {key}"
 
 
+@pytest.mark.linux_only("enforcer.cgroup._pid_exists checks /proc/<pid>")
 def test_pid_exists_true_for_own_pid_false_for_absurd_pid():
     """_pid_exists: True for own PID, False for absurd PID"""
     import os
@@ -176,6 +179,7 @@ def test_cgroup_cpuset_in_subtree_control_does_not_hide_a_missing_cpu_token(tmp_
     assert (parent / "cgroup.subtree_control").read_text() == "+cpu\n"
 
 
+@pytest.mark.linux_only("cgroup v2 backend reads /proc/<pid>")
 def test_cgroup_release_moves_pid_back_to_its_original_cgroup(tmp_path):
     """cgroup: release moves the PID back to its ORIGINAL cgroup, not the daemon's"""
     import os as _os
@@ -196,6 +200,7 @@ def test_cgroup_release_moves_pid_back_to_its_original_cgroup(tmp_path):
     assert pid not in enf.throttled_pids
 
 
+@pytest.mark.linux_only("cgroup v2 backend reads /proc/<pid>")
 def test_cgroup_a_failed_release_keeps_tracking_the_pid_no_silent_leak(tmp_path):
     """cgroup: a failed release keeps tracking the PID (no silent leak)"""
     import os as _os
@@ -231,6 +236,7 @@ def test_network_enabled_but_helper_missing_to_not_ready_clear_reason():
     assert "helper not installed" in enf.status()["reason"]
 
 
+@pytest.mark.linux_only("the network helper needs euid/sudo (POSIX)")
 def test_network_per_app_marks_go_only_through_sudo_helper():
     """network: per-app marks go through 'sudo -n <helper>' only (no raw tc, no TBF)"""
     cfg = _make_config()

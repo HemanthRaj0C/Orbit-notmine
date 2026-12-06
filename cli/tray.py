@@ -12,6 +12,10 @@ Writes comprehensive diagnostic logs to:
 
 Run directly (for testing):
     python cli/tray.py --db data/runtime/sandbox.db
+
+Backends: GTK 3 (AppIndicator / StatusIcon) on Linux; on Windows a pystray
+icon (`PystrayTrayApp`) with the same menu, the same PNG icons
+(assets/icons/hicolor/64x64/apps) and the same pure tray_view().
 """
 
 from __future__ import annotations
@@ -89,7 +93,8 @@ try:
     logger.debug("GTK 3.0 successfully imported via PyGObject.")
 except Exception as exc:
     _GTK = False
-    logger.error("Failed to import GTK 3.0: %s", exc)
+    # Expected on Windows (pystray backend); an error anywhere else.
+    (logger.debug if sys.platform == "win32" else logger.error)("Failed to import GTK 3.0: %s", exc)
 
 _APPINDICATOR = False
 if _GTK:
@@ -291,9 +296,19 @@ def _log_system_diagnostics() -> None:
     logger.info("═" * 60)
 
 
+_PYSTRAY_ICON = None      # the running pystray.Icon on Windows (balloon notifications)
+
+
 def _send_desktop_notify(title: str, body: str, urgency: str = "normal") -> None:
-    """Send a desktop notification via Notify or notify-send."""
+    """Send a desktop notification via Notify or notify-send (Windows: the tray icon's balloon)."""
     logger.debug("Sending desktop notification: title='%s', body='%s', urgency='%s'", title, body, urgency)
+    if sys.platform == "win32":
+        try:
+            if _PYSTRAY_ICON is not None:
+                _PYSTRAY_ICON.notify(body, title)
+        except Exception as exc:
+            logger.debug("pystray notify failed: %s", exc)
+        return
     if _NOTIFY:
         try:
             n = Notify.Notification.new(title, body, _theme_icon(_ICON_APP))
@@ -482,6 +497,13 @@ class StatusReader(threading.Thread):
 
 
 def _pid_alive(pid) -> bool:
+    if sys.platform == "win32":
+        # Never os.kill(pid, 0) on Windows: signal 0 is CTRL_C_EVENT there.
+        try:
+            import psutil
+            return psutil.pid_exists(int(pid))
+        except (TypeError, ValueError):
+            return False
     try:
         os.kill(int(pid), 0)
         return True
@@ -792,15 +814,204 @@ class OrbitTrayApp:
         Gtk.main()
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Windows: pystray backend (same menu model, same icons, same tray_view)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_PNG_SIZE = "64x64"
+_NEW_CONSOLE = 0x00000010            # CREATE_NEW_CONSOLE
+
+
+def _icon_png(name: str) -> Path:
+    """PNG for a logical icon name (falls back to the plain app icon)."""
+    p = _ICON_THEME / _PNG_SIZE / "apps" / f"{name}.png"
+    return p if p.exists() else _ICON_THEME / _PNG_SIZE / "apps" / f"{_ICON_APP}.png"
+
+
+def _console_python() -> str:
+    """python.exe next to pythonw.exe: commands opened from the tray need a console."""
+    exe = Path(sys.executable)
+    if exe.name.lower() == "pythonw.exe" and (exe.parent / "python.exe").exists():
+        return str(exe.parent / "python.exe")
+    return str(exe)
+
+
+def _open_console(args: list[str]) -> bool:
+    """Run a command in a new console window that stays open (Windows)."""
+    try:
+        subprocess.Popen(["cmd.exe", "/k", subprocess.list2cmdline(args)],
+                         creationflags=_NEW_CONSOLE if sys.platform == "win32" else 0)
+        return True
+    except Exception as exc:
+        logger.error("Could not open a console for %s: %s", args, exc)
+        return False
+
+
+def pystray_menu_model(app: "PystrayTrayApp") -> list[tuple]:
+    """(label or callable, handler or None, kwargs) rows of the tray menu; None = separator.
+    The same entries as the GTK menu (OrbitTrayApp._build_menu)."""
+    rows: list = [
+        (lambda _i: app.view.headline, None, {"enabled": False}),
+        (lambda _i: app.view.battery_line, None, {"enabled": False}),
+        (lambda _i: app.view.apps_line, None, {"enabled": False}),
+        None,
+        ("Open Dashboard", app.on_open_status, {"default": True}),
+        ("Battery Report", app.on_open_report, {}),
+        None,
+        ("Mode", None, {"enabled": False}),
+    ]
+    for key, label in OrbitTrayApp.MODES:
+        rows.append((label, app.mode_handler(key),
+                     {"checked": (lambda k: lambda _i: app.mode == k)(key), "radio": True}))
+    rows += [
+        None,
+        ("Restart Orbit", app.on_restart, {}),
+        ("View Logs", app.on_show_logs, {}),
+        None,
+        ("Quit Tray", app.on_quit, {}),
+    ]
+    return rows
+
+
+class PystrayTrayApp:
+    """Orbit's notification-area icon on Windows (pystray + Pillow)."""
+
+    UPDATE_INTERVAL_S = 10
+
+    def __init__(self, db_path: Path, icon_factory=None) -> None:
+        self._db_path = db_path
+        self._reader = StatusReader(db_path)
+        self._stop = threading.Event()
+        self.mode = OrbitTrayApp._current_mode()
+        self.view = tray_view(self._reader.status, self.mode)
+        self._images: dict[str, object] = {}
+        self._last_icon: str | None = None
+        if icon_factory is None:
+            import pystray
+            icon_factory = pystray
+        self._pystray = icon_factory
+        self._icon = icon_factory.Icon("orbit", self._image(self.view.icon), "Orbit",
+                                       self._build_menu())
+
+    def _image(self, name: str):
+        if name not in self._images:
+            from PIL import Image
+            self._images[name] = Image.open(_icon_png(name))
+        return self._images[name]
+
+    def _build_menu(self):
+        ps = self._pystray
+        items = []
+        for row in pystray_menu_model(self):
+            if row is None:
+                items.append(ps.Menu.SEPARATOR)
+            else:
+                label, handler, kw = row
+                items.append(ps.MenuItem(label, handler, **kw))
+        return ps.Menu(*items)
+
+    # ── Handlers (pystray calls them as handler(icon, item)) ─────────────────
+
+    def mode_handler(self, mode: str):
+        def _h(_icon=None, _item=None) -> None:
+            logger.info(">>> Menu: mode → %s", mode)
+            try:
+                if mode == "paused":
+                    write_state({"paused": True})
+                else:
+                    write_state({"paused": False, "shadow_mode": mode == "shadow"})
+                self.mode = mode
+                self.update()
+            except Exception as exc:
+                logger.exception("Could not change mode: %s", exc)
+                _send_desktop_notify("Orbit", f"Could not change mode: {exc}", "critical")
+        return _h
+
+    def _cli(self, command: str) -> None:
+        _open_console([_console_python(), str(_PROJECT_ROOT / "cli" / "__init__.py"),
+                       "--db", str(self._db_path), command])
+
+    def on_open_status(self, _icon=None, _item=None) -> None:
+        self._cli("status")
+
+    def on_open_report(self, _icon=None, _item=None) -> None:
+        self._cli("report")
+
+    def on_restart(self, _icon=None, _item=None) -> None:
+        try:
+            from orbit_platform import get_platform
+            cmd = get_platform().service_host.restart_command(DAEMON_UNIT)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                                 creationflags=0x08000000 if sys.platform == "win32" else 0)
+            logger.info("Restart %s → exit %d: %s", cmd, res.returncode, (res.stdout + res.stderr).strip())
+            _send_desktop_notify("Orbit", "Daemon restarted." if res.returncode == 0 else
+                                 f"Restart failed: {(res.stderr or res.stdout).strip()[:200]}")
+        except Exception as exc:
+            logger.exception("Restart failed: %s", exc)
+            _send_desktop_notify("Orbit", f"Restart failed: {exc}", "critical")
+
+    def on_show_logs(self, _icon=None, _item=None) -> None:
+        try:
+            from core.config import load_config
+            log = resolve(load_config()[0]["logging"]["log_file"])
+            _open_console(["powershell.exe", "-NoProfile", "-Command",
+                           f"Get-Content -LiteralPath '{log}' -Tail 200 -Wait"])
+        except Exception as exc:
+            logger.exception("Error in on_show_logs: %s", exc)
+
+    def on_quit(self, _icon=None, _item=None) -> None:
+        self._stop.set()
+        self._reader.stop()
+        self._icon.stop()
+
+    # ── Updates ──────────────────────────────────────────────────────────────
+
+    def update(self) -> None:
+        try:
+            st = self._reader.status
+            self.mode = OrbitTrayApp._current_mode(st.get("shadow"))
+            self.view = tray_view(st, self.mode)
+            if self.view.icon != self._last_icon:
+                self._icon.icon = self._image(self.view.icon)
+                self._last_icon = self.view.icon
+            self._icon.title = self.view.tooltip[:127]      # Windows tooltip limit: 128 chars
+            self._icon.update_menu()
+        except Exception as exc:
+            logger.exception("Error during update: %s", exc)
+
+    def _loop(self, icon) -> None:
+        global _PYSTRAY_ICON
+        icon.visible = True
+        _PYSTRAY_ICON = icon
+        self._reader._poll()
+        while not self._stop.is_set():
+            self.update()
+            self._stop.wait(self.UPDATE_INTERVAL_S)
+
+    def run(self) -> None:
+        logger.info("Starting the pystray tray icon...")
+        self._reader.start()
+        self._icon.run(setup=self._loop)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Orbit tray indicator")
     ap.add_argument("--db", type=Path,
-                    default=_PROJECT_ROOT / "data" / "runtime" / "sandbox.db",
+                    default=resolve("data/runtime/sandbox.db"),    # %LOCALAPPDATA%\Orbit on Windows
                     help="Path to the Orbit SQLite database")
     args = ap.parse_args()
 
     _setup_logging()
     _log_system_diagnostics()
+
+    if sys.platform == "win32":
+        try:
+            PystrayTrayApp(args.db).run()
+        except KeyboardInterrupt:
+            pass
+        except Exception as exc:
+            logger.exception("Unhandled exception in the Windows tray: %s", exc)
+        return
 
     app = OrbitTrayApp(args.db)
     try:

@@ -10,6 +10,10 @@ so it cannot change any decision.
 Every reader is a plain file read under /sys or /proc (no subprocess) and
 returns None when the signal does not exist on this machine (no PSI, no
 battery, no network sysfs, …). Roots are parameters so tests use fake trees.
+
+Other platforms (Windows) pass `pressure=` (the platform PressureSource's
+reading, see `flatten_pressure`) and `online=` to build_context instead; the
+battery always comes from the daemon's BatterySource reading.
 """
 
 from __future__ import annotations
@@ -72,6 +76,8 @@ class Context:
 
 # ── Readers ──────────────────────────────────────────────────────────────────
 
+_SYSFS = object()          # build_context(online=…) default: read /sys/class/net
+
 _PSI_KEYS = ("psi_cpu_some_avg10", "psi_cpu_some_avg60", "psi_mem_some_avg10",
              "psi_mem_some_avg60", "psi_mem_full_avg10", "psi_io_some_avg10", "psi_io_some_avg60")
 
@@ -89,6 +95,24 @@ def read_psi(root: Path = CGROUP_ROOT) -> dict[str, float | None]:
         out[f"psi_{short}_some_avg60"] = some.get("avg60")
         if res == "memory":
             out["psi_mem_full_avg10"] = (data.get("full") or {}).get("avg10")
+    return out
+
+
+def flatten_pressure(reading: dict[str, Any] | None) -> dict[str, float | None]:
+    """
+    A PressureSource reading ({"cpu": {"avg10", "avg60", …} | None, "memory": …,
+    "io": …}; "full" sub-dicts optional) as read_psi()'s flat keys.
+    """
+    reading = reading or {}
+    out: dict[str, float | None] = {}
+    for res, short in (("cpu", "cpu"), ("memory", "mem"), ("io", "io")):
+        data = reading.get(res) or {}
+        some = data.get("some", data) if isinstance(data, dict) else {}
+        out[f"psi_{short}_some_avg10"] = (some or {}).get("avg10")
+        out[f"psi_{short}_some_avg60"] = (some or {}).get("avg60")
+        if res == "memory":
+            out["psi_mem_full_avg10"] = ((data.get("full") if isinstance(data, dict) else None)
+                                         or {}).get("avg10")
     return out
 
 
@@ -133,8 +157,14 @@ def session_locked(proc_names: Iterable[str]) -> bool:
 def build_context(*, now: float, battery: Any = None, idle_ms: int | None = None,
                   fg_app: str | None = None, fullscreen: bool = False,
                   audio_count: int = 0, locked: bool = False,
-                  psi_root: Path = CGROUP_ROOT, net_root: Path = NET_ROOT) -> Context:
-    """Assemble a Context from values the daemon already has + cheap sysfs reads."""
+                  psi_root: Path = CGROUP_ROOT, net_root: Path = NET_ROOT,
+                  pressure: dict[str, float | None] | None = None,
+                  online: Any = _SYSFS) -> Context:
+    """
+    Assemble a Context from values the daemon already has + cheap sysfs reads.
+    `pressure` (flat psi_* keys) and `online` replace the sysfs reads when given
+    (platforms without /sys).
+    """
     on_ac = getattr(battery, "on_ac", None)
     return Context(
         ts=int(now),
@@ -145,10 +175,10 @@ def build_context(*, now: float, battery: Any = None, idle_ms: int | None = None
         fg_app=None if locked else fg_app,
         fullscreen=bool(fullscreen) and not locked,
         audio_pids=int(audio_count),
-        net_online=net_online(net_root),
+        net_online=net_online(net_root) if online is _SYSFS else online,
         hour_of_week=hour_of_week(now),
         session_locked=bool(locked),
-        **read_psi(psi_root),
+        **(read_psi(psi_root) if pressure is None else {k: pressure.get(k) for k in _PSI_KEYS}),
     )
 
 

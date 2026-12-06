@@ -201,7 +201,7 @@ def test_parser_db_flag_changes_db_path():
     """parser: --db flag changes db path"""
     parser = build_parser()
     args = parser.parse_args(["--db", "/tmp/test.db", "status"])
-    assert str(args.db) == "/tmp/test.db"
+    assert args.db == Path("/tmp/test.db")
 
 
 def test_parser_override_requires_exactly_one_mode_flag():

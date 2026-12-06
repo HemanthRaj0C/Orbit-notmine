@@ -18,6 +18,44 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
+IS_WINDOWS = sys.platform == "win32"
+
+
+def pytest_collection_modifyitems(config, items):
+    """`@pytest.mark.linux_only("why")`: skipped on Windows with that reason (runs everywhere else)."""
+    if not IS_WINDOWS:
+        return
+    for item in items:
+        m = item.get_closest_marker("linux_only")
+        if m is not None:
+            why = m.args[0] if m.args else m.kwargs.get("reason", "Linux-only")
+            item.add_marker(pytest.mark.skip(reason=f"Linux only: {why}"))
+
+
+@pytest.fixture(autouse=True)
+def _linux_platform_on_windows(request, monkeypatch):
+    """
+    The pre-G4 suite tests the Linux platform's logic with its OS calls faked
+    (systemctl, /sys trees, collectors). On Windows pin ORBIT_PLATFORM=linux so
+    that logic is what runs there too; the Windows platform's own tests
+    (tests/test_windows_*.py, or `@pytest.mark.native_platform`) are left alone.
+    No effect on Linux.
+    """
+    if not IS_WINDOWS or request.node.get_closest_marker("native_platform") \
+            or Path(str(request.node.fspath)).name.startswith("test_windows_"):
+        yield
+        return
+    import orbit_platform
+    from orbit_platform.linux import processes as linux_processes
+    monkeypatch.setenv("ORBIT_PLATFORM", "linux")
+    # psutil has no `uids` on Windows; the Linux process source then reports uid None.
+    monkeypatch.setattr(linux_processes, "_PSUTIL_ATTRS",
+                        [a for a in linux_processes._PSUTIL_ATTRS if a != "uids"])
+    orbit_platform._reset_cache()
+    yield
+    orbit_platform._reset_cache()
+
+
 @pytest.fixture
 def db_path(tmp_path) -> Path:
     """Path of a not-yet-created SQLite DB inside the test's tmp dir."""
@@ -71,5 +109,6 @@ def fake_systemctl():
     """A FakeSystemctl wired in as `subprocess.run`, with systemctl 'installed' and a non-root euid."""
     fake = FakeSystemctl()
     with patch("enforcer.systemd_scope.shutil.which", return_value="/usr/bin/systemctl"), \
-            patch("subprocess.run", side_effect=fake), patch("enforcer.os.geteuid", return_value=1000):
+            patch("subprocess.run", side_effect=fake), \
+            patch("enforcer.os.geteuid", return_value=1000, create=True):   # create: Windows has none
         yield fake

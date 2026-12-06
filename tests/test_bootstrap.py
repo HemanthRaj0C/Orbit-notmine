@@ -23,7 +23,9 @@ BOOTSTRAP = ROOT / "scripts" / "bootstrap.sh"
 BASH = shutil.which("bash")
 DEPS = ("python", "venv", "gi", "indicator", "notify", "icons", "pactl", "x11", "gnome-ext")
 
-pytestmark = pytest.mark.skipif(BASH is None, reason="bash not available")
+pytestmark = [pytest.mark.skipif(BASH is None, reason="bash not available"),
+              pytest.mark.linux_only("scripts/bootstrap.sh is the Linux installer (bash, os-release, "
+                                     "package managers); Windows uses install.ps1 / run_local.ps1")]
 
 
 OS_RELEASE = {

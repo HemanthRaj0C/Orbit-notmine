@@ -367,7 +367,13 @@ def _local_pid() -> Optional[int]:
     (orbit_daemon.py or the old powerlayer_daemon.py), never a recycled PID."""
     try:
         pid = int(DAEMON_PID.read_text().strip())
-        os.kill(pid, 0)
+        if sys.platform == "win32":
+            # os.kill(pid, 0) on Windows sends CTRL_C_EVENT (0) to a console group
+            import psutil
+            if not psutil.pid_exists(pid):
+                return None
+        else:
+            os.kill(pid, 0)
     except Exception:
         return None
     return pid if is_daemon_cmdline(_pid_cmdline(pid)) else None
@@ -451,14 +457,14 @@ def main(argv: list[str] | None = None) -> None:
         if not _RESULTS_JSON.exists():
             logger.error("No results file found at %s. Run the benchmark first.", _RESULTS_JSON)
             sys.exit(1)
-        with open(_RESULTS_JSON) as f:
+        with open(_RESULTS_JSON, encoding="utf-8") as f:
             saved = json.load(f)
         report = generate_report(
             saved.get("baseline"),
             saved.get("active"),
             saved.get("throttle_stats", {}),
         )
-        _REPORT_PATH.write_text(report)
+        _REPORT_PATH.write_text(report, encoding="utf-8")
         print(f"\nReport written to: {_REPORT_PATH}")
         print(report)
         return
@@ -558,13 +564,13 @@ def main(argv: list[str] | None = None) -> None:
         "throttle_stats": throttle_stats,
         "generated_at":  datetime.now().isoformat(),
     }
-    with open(_RESULTS_JSON, "w") as f:
+    with open(_RESULTS_JSON, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2)
     logger.info("Raw results saved to %s", _RESULTS_JSON)
 
     # ── Generate report ───────────────────────────────────────────────────────
     report = generate_report(baseline_result, active_result, throttle_stats)
-    _REPORT_PATH.write_text(report)
+    _REPORT_PATH.write_text(report, encoding="utf-8")
 
     print("\n" + "=" * 60)
     print(report)

@@ -27,7 +27,10 @@ from core.paths import DAEMON_SCRIPTS, LEGACY_PROD_DB, PROD_DB, is_daemon_cmdlin
 from storage.db import get_connection, legacy_db_path, migrate_legacy_db_name, schema_version
 
 ROOT = Path(__file__).resolve().parent.parent
-needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+def needs_bash(fn):
+    """bash + Linux process tools (on Windows `bash` may even be WSL's launcher)."""
+    fn = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")(fn)
+    return pytest.mark.linux_only("scripts/orbit-procs.sh / run_local.sh are bash + /proc")(fn)
 
 
 # ── powerlayer.db → orbit.db ─────────────────────────────────────────────────
@@ -36,15 +39,17 @@ def test_production_db_is_orbit_db():
     assert PROD_DB.name == "orbit.db" and LEGACY_PROD_DB.name == "powerlayer.db"
     assert PROD_DB.parent == LEGACY_PROD_DB.parent
     for unit in ("orbit.service", "orbit-tray.service"):
-        text = (ROOT / "scripts" / unit).read_text()
+        text = (ROOT / "scripts" / unit).read_text(encoding="utf-8")
         assert "orbit.db" in text and "powerlayer.db" not in text
-    svc = (ROOT / "scripts" / "orbit.service").read_text()
+    svc = (ROOT / "scripts" / "orbit.service").read_text(encoding="utf-8")
     assert "tools/orbit_daemon.py --db" in svc and "tools/orbit_daemon.py --cleanup" in svc
     assert "RestartPreventExitStatus=2 3" in svc
-    inst = (ROOT / "install.sh").read_text()
+    inst = (ROOT / "install.sh").read_text(encoding="utf-8")
     assert 'data/runtime/orbit.db" "\\$@"' in inst and "$PROJECT_ROOT/tools/powerlayer_daemon.py" not in inst
 
 
+@pytest.mark.linux_only("renames powerlayer.db while a writer still has it open: POSIX allows that, "
+                        "Windows does not (and Windows installs never had a powerlayer.db)")
 def test_legacy_db_is_copied_with_uncheckpointed_wal_and_old_file_kept(tmp_path):
     old = tmp_path / "powerlayer.db"
     w = sqlite3.connect(old, isolation_level=None)
@@ -185,6 +190,7 @@ def test_pid_matching_on_live_processes_with_either_name(fake_daemons):
     assert r.returncode == 1                                   # pytest itself is not a daemon
 
 
+@pytest.mark.linux_only("evaluation/benchmark reads /proc/<pid>/cmdline (the benchmark is Linux-only)")
 def test_benchmark_local_pid_recognises_both_names_but_not_a_recycled_pid(fake_daemons, tmp_path):
     from evaluation import benchmark
     pidfile = tmp_path / "daemon.pid"
@@ -197,7 +203,7 @@ def test_benchmark_local_pid_recognises_both_names_but_not_a_recycled_pid(fake_d
 
 
 def test_run_local_uses_the_new_entry_point_and_checks_the_pid():
-    text = (ROOT / "run_local.sh").read_text()
+    text = (ROOT / "run_local.sh").read_text(encoding="utf-8")
     assert "tools/powerlayer_daemon.py" not in text
     assert text.count("tools/orbit_daemon.py") == 2
     assert 'source "$PROJECT_ROOT/scripts/orbit-procs.sh"' in text
@@ -239,7 +245,7 @@ def test_orbit_model_is_the_class_and_old_name_is_an_alias():
 
 
 def test_gitignore_ignores_agent_worktrees():
-    assert ".claude/" in (ROOT / ".gitignore").read_text().splitlines()
+    assert ".claude/" in (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
 
 
 # ── Hygiene ──────────────────────────────────────────────────────────────────

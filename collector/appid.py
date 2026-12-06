@@ -44,6 +44,9 @@ SESSION_ROOT_NAMES = frozenset({
     "gdm-x-session", "sddm-helper", "lightdm", "greetd", "login", "sshd", "uwsm",
     "gnome-session-binary", "xfce4-session", "lxsession", "openbox", "i3", "bspwm",
     "cosmic-session", "cosmic-comp", "dbus-daemon", "dbus-broker",
+    # Windows (names without ".exe"; orbit_platform/windows drops other users'
+    # processes, so services.exe / svchost.exe (SYSTEM) are never seen as parents)
+    "explorer", "userinit", "sihost", "svchost", "winlogon", "wininit", "services",
 })
 
 # Launchers / sandboxes that are never the "real" app name.
@@ -164,10 +167,15 @@ def group_apps(
     self_markers: Iterable[str] = (),
 ) -> dict[str, App]:
     """Group processes into apps. Processes of other users and kernel threads are dropped."""
-    my_uid = os.getuid() if my_uid is None else my_uid
+    if my_uid is None:
+        # Windows has no uids: its ProcessSource returns only our own processes (uid None).
+        my_uid = os.getuid() if hasattr(os, "getuid") else None
     whitelist = list(whitelist)
     self_pids = set(self_pids)
     self_markers = [m for m in self_markers if m]
+    if os.sep == "\\":
+        # Windows: compare paths with "/" so "C:\x\tools" matches "C:/x/tools" (and mixes)
+        self_markers = [m.replace("\\", "/") for m in self_markers]
     by_pid = {p.pid: p for p in procs}
 
     def unit(p: ProcInfo) -> str | None:
@@ -192,7 +200,8 @@ def group_apps(
     for p in procs:
         if _is_kernel_thread(p):
             continue
-        if p.pid in self_pids or any(m in p.cmdline for m in self_markers):
+        cmdline = p.cmdline.replace("\\", "/") if os.sep == "\\" else p.cmdline
+        if p.pid in self_pids or any(m in cmdline for m in self_markers):
             continue      # Orbit's own daemon / tray / CLI: never a candidate
         if my_uid != 0 and p.uid is not None and p.uid != my_uid:
             continue      # other users / root daemons: never ours to touch

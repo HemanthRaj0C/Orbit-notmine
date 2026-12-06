@@ -11,12 +11,15 @@ Usage:
   python tools/orbit_daemon.py --verbose          # print per-app decisions
   python tools/orbit_daemon.py --once             # one cycle, then exit
   python tools/orbit_daemon.py --cleanup          # undo leftover restrictions and exit
+  python tools/orbit_daemon.py --stop             # Windows: ask the running daemon to stop
+                                                  # (it undoes its restrictions first)
 
 Mode precedence: the tray / `orbit mode` toggle (data/runtime/state.json)
 > --live/--shadow > config.yaml `shadow_mode`.
 
-Exit codes: 0 ok · 1 already running / no model · 2 invalid config.yaml ·
-3 database schema problem (failed migration, or DB from a newer Orbit).
+Exit codes: 0 ok · 1 already running / no model / --stop found no daemon ·
+2 invalid config.yaml · 3 database schema problem (failed migration, or DB from
+a newer Orbit) · 4 platform not supported.
 """
 
 from __future__ import annotations
@@ -44,6 +47,28 @@ def _db_error(exc: Exception) -> int:
     return EXIT_DB
 
 
+def _stop_daemon(timeout: float) -> int:
+    """--stop: signal the platform's stop request and wait for the daemon to exit."""
+    import time
+    from orbit_platform import get_platform
+    request = get_platform().request_stop
+    if request is None:
+        print("Orbit: --stop is for Windows; use `systemctl --user stop orbit` or "
+              "`./run_local.sh stop`.", file=sys.stderr)
+        return EXIT_BUSY
+    if not request(DAEMON_PID):
+        print("Orbit: no running daemon to stop.")
+        return EXIT_BUSY
+    deadline = time.monotonic() + max(0.0, timeout)
+    while time.monotonic() < deadline:
+        if not DAEMON_PID.exists():
+            print("Orbit daemon stopped.")
+            return EXIT_OK
+        time.sleep(0.25)
+    print(f"Orbit: the daemon did not stop within {timeout:.0f}s.", file=sys.stderr)
+    return EXIT_BUSY
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Orbit adaptive battery daemon")
     mode = ap.add_mutually_exclusive_group()
@@ -56,6 +81,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--once", action="store_true", help="run a single cycle and exit")
     ap.add_argument("--cleanup", action="store_true",
                     help="undo all restrictions recorded in the DB and exit")
+    ap.add_argument("--stop", action="store_true",
+                    help="ask the running daemon to stop gracefully and wait (Windows; on Linux "
+                         "use systemctl --user stop orbit / ./run_local.sh stop)")
+    ap.add_argument("--timeout", type=float, default=20.0,
+                    help="seconds --stop waits for the daemon to exit (default 20)")
     args = ap.parse_args(argv)
 
     from storage.db import MigrationError, legacy_db_path, migrate_legacy_db_name
@@ -68,6 +98,9 @@ def main(argv: list[str] | None = None) -> int:
     except NotImplementedError as exc:
         print(f"Orbit: this platform is not supported yet ({exc}).", file=sys.stderr)
         return EXIT_UNSUPPORTED
+
+    if args.stop:
+        return _stop_daemon(args.timeout)
 
     if args.cleanup:
         # Undoing restrictions must work even with a broken config.yaml.
@@ -105,8 +138,8 @@ def main(argv: list[str] | None = None) -> int:
 
     lock = InstanceLock()
     if not lock.acquire():
-        print(f"Orbit daemon is already running ({DAEMON_PID.with_suffix('.lock')} is held).",
-              file=sys.stderr)
+        held = getattr(lock, "name", None) or DAEMON_PID.with_suffix('.lock')
+        print(f"Orbit daemon is already running ({held} is held).", file=sys.stderr)
         return EXIT_BUSY
     try:
         try:
