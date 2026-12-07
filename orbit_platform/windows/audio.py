@@ -34,7 +34,7 @@ RPC_E_CHANGED_MODE = -2147417850          # 0x80010106: COM already initialised 
 
 
 class GUID(ctypes.Structure):
-    _fields_ = [("Data1", c_ulong), ("Data2", ctypes.c_ushort), ("Data3", ctypes.c_ushort),
+    _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_ushort), ("Data3", ctypes.c_ushort),
                 ("Data4", ctypes.c_ubyte * 8)]
 
 

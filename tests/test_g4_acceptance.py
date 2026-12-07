@@ -13,6 +13,7 @@ unknown foreground => no throttle, single instance via a named mutex.
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import sys
 from types import SimpleNamespace
@@ -254,9 +255,11 @@ def test_idle_priority_is_never_raised(win, conn):
     assert win.procs[100].prio == IDLE and win.procs[100].power == (0, 0)
 
 
-def test_whitelisted_shell_and_self_processes_are_protected_when_grouped():
+def test_whitelisted_shell_and_self_processes_are_protected_when_grouped(monkeypatch):
+    # Windows path rules ("\\" == "/"), also when the suite runs on Linux CI
+    monkeypatch.setattr(os, "sep", "\\")
     me = os.getpid()
-    tools_dir = os.path.join("C:\\", "x", "orbit", "tools")
+    tools_dir = ntpath.join("C:\\", "x", "orbit", "tools")
     procs = [
         ProcInfo(900, 0, "explorer", None, 0.5),
         ProcInfo(910, 900, "RuntimeBroker", None, 0.2),

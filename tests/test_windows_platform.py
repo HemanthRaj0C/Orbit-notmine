@@ -572,6 +572,107 @@ def test_pystray_tray_uses_the_same_view_and_menu(tmp_path, monkeypatch):
     assert app._icon.stopped
 
 
+def _fake_tray(tmp_path, monkeypatch):
+    from cli import tray
+    monkeypatch.setenv("ORBIT_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(tray, "read_state", lambda *a, **k: {"shadow_mode": True})
+    monkeypatch.setattr(tray.PystrayTrayApp, "_image", lambda self, name: f"img:{name}")
+    return tray, tray.PystrayTrayApp(tmp_path / "none.db", icon_factory=_FakePystray)
+
+
+def test_pystray_tray_leaves_windows_alone_when_nothing_changed(tmp_path, monkeypatch):
+    """(hover freeze) The 10 s loop re-sent tooltip + menu even when unchanged."""
+    _tray, app = _fake_tray(tmp_path, monkeypatch)
+    app.update()
+    first = app._icon.updated
+    title_sets = []
+    type(app._icon).title = property(lambda s: s.__dict__.get("_t"),
+                                     lambda s, v: (title_sets.append(v), s.__dict__.__setitem__("_t", v)))
+    try:
+        for _ in range(5):
+            app.update()
+        assert app._icon.updated == first and title_sets == []
+        app._reader._status = {"running": True, "battery_pct": 50.0, "on_ac": False, "shadow": True,
+                               "active_procs": 4, "throttled_apps": []}
+        app.update()                                   # a real change: applied once
+        assert app._icon.updated == first + 1 and len(title_sets) == 1
+    finally:
+        del type(app._icon).title
+
+
+def test_pystray_tray_changes_the_icon_only_on_its_message_loop_thread(tmp_path, monkeypatch):
+    """On Windows, update() only posts; the change is applied by the message-loop handler."""
+    tray, app = _fake_tray(tmp_path, monkeypatch)
+    monkeypatch.setattr(tray.sys, "platform", "win32")
+    posted = []
+
+    class _U32:
+        @staticmethod
+        def PostMessageW(hwnd, msg, w, l):
+            posted.append((hwnd, msg))
+            return 1
+
+    app._icon._hwnd, app._icon._message_handlers, app._user32 = 1234, {}, _U32()
+    app._reader._status = {"running": True, "battery_pct": 50.0, "on_ac": False, "shadow": False,
+                           "active_procs": 4, "throttled_apps": ["slack"]}
+    monkeypatch.setattr(tray.OrbitTrayApp, "_current_mode", staticmethod(lambda d=None: "live"))
+    before = app._icon.icon
+    app.update()                                       # background thread: post only
+    assert posted == [(1234, app._WM_ORBIT_REFRESH)]
+    assert app._icon.icon == before and app._icon.updated == 0
+    app._icon._message_handlers[app._WM_ORBIT_REFRESH](0, 0)    # the message-loop thread
+    assert app._icon.icon == "img:orbit-throttle" and app._icon.updated == 1
+    app.update()                                       # unchanged: nothing posted
+    assert len(posted) == 1
+
+
+def test_pystray_never_rebuilds_the_menu_while_it_is_open(tmp_path, monkeypatch):
+    """(stuck highlight) A status change while the right-click menu was open destroyed
+    the menu on screen. It must wait until the menu closes."""
+    tray, app = _fake_tray(tmp_path, monkeypatch)
+    monkeypatch.setattr(tray.sys, "platform", "win32")
+    queue = []
+
+    class _U32:
+        @staticmethod
+        def PostMessageW(hwnd, msg, w, l):
+            queue.append(msg)
+            return 1
+
+    seen_during_menu = {}
+
+    def pystray_on_notify(wparam, lparam):            # blocks like TrackPopupMenuEx
+        app._reader._status = {"running": True, "battery_pct": 50.0, "on_ac": False,
+                               "shadow": True, "active_procs": 25, "throttled_apps": []}
+        app.update()                                   # background tick while the menu is open
+        for msg in list(queue):                        # the menu's modal loop dispatches it
+            handlers[msg](0, 0)
+        seen_during_menu["updated"] = app._icon.updated
+        return 0
+
+    handlers = {app._WM_PYSTRAY_NOTIFY: pystray_on_notify}
+    app._icon._hwnd, app._icon._message_handlers, app._user32 = 1234, handlers, _U32()
+    app.update()
+    handlers[app._WM_ORBIT_REFRESH](0, 0)
+    queue.clear()
+    before = app._icon.updated
+    handlers[app._WM_PYSTRAY_NOTIFY](0, 0x0205)        # right-click: menu opens, then closes
+    assert seen_during_menu["updated"] == before       # untouched while open
+    assert app._icon.updated == before + 1             # applied right after it closed
+    assert app.view.apps_line.startswith("Monitoring 25")
+
+
+def test_pystray_restart_does_not_block_the_menu_thread(tmp_path, monkeypatch):
+    import threading
+    _tray, app = _fake_tray(tmp_path, monkeypatch)
+    gate, done = threading.Event(), threading.Event()
+    monkeypatch.setattr(app, "_restart", lambda: (gate.wait(5), done.set()))
+    app.on_restart()                                   # returns at once
+    assert not done.is_set()
+    gate.set()
+    assert done.wait(5)
+
+
 def test_tray_view_is_shared_by_both_backends():
     from cli import tray
     v = tray.tray_view({"running": False, "active_procs": 0}, "live")

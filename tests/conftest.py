@@ -7,7 +7,9 @@ and again here so `pytest tests/test_x.py` also works from other directories.
 
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +18,13 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+# Never read or write the real runtime dir (an installed Orbit's state.json,
+# pid files, logs: %LOCALAPPDATA%\Orbit on Windows, data/runtime on Linux).
+# Tests that read the mode from state.json would otherwise follow the user's
+# own `orbit mode` toggle. Set before any `core.paths` import; tests that need
+# a specific dir still set/delete ORBIT_RUNTIME_DIR themselves.
+os.environ["ORBIT_RUNTIME_DIR"] = tempfile.mkdtemp(prefix="orbit-test-runtime-")
 
 
 IS_WINDOWS = sys.platform == "win32"

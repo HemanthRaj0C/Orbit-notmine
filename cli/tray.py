@@ -276,6 +276,9 @@ def _log_system_diagnostics() -> None:
         logger.info("  %-16s : %s", name, "OK" if p.exists() else f"MISSING ({p})")
 
     # Terminal binaries check
+    if sys.platform == "win32":
+        logger.info("═" * 60)        # consoles are cmd.exe / PowerShell: nothing to look for
+        return
     logger.info("── Terminal Emulators Check ──")
     candidates = [
         "x-terminal-emulator", "xfce4-terminal", "gnome-terminal",
@@ -837,9 +840,16 @@ def _console_python() -> str:
 
 
 def _open_console(args: list[str]) -> bool:
-    """Run a command in a new console window that stays open (Windows)."""
+    """Run a command in a new console window that stays open (Windows).
+
+    The command line is built as ONE string: passing a list made Popen quote it
+    a second time (\\"...\\"), which cmd.exe does not understand, so PowerShell
+    got a quoted string and only printed it. `/s /k "..."` makes cmd strip just
+    the outer pair of quotes and run the rest as is, so arguments with spaces
+    (paths) keep their own quotes.
+    """
     try:
-        subprocess.Popen(["cmd.exe", "/k", subprocess.list2cmdline(args)],
+        subprocess.Popen(f'cmd.exe /s /k "{subprocess.list2cmdline(args)}"',
                          creationflags=_NEW_CONSOLE if sys.platform == "win32" else 0)
         return True
     except Exception as exc:
@@ -886,6 +896,11 @@ class PystrayTrayApp:
         self.view = tray_view(self._reader.status, self.mode)
         self._images: dict[str, object] = {}
         self._last_icon: str | None = None
+        self._view_lock = threading.Lock()
+        self._pending: tuple[TrayView, str] | None = None    # computed, not yet shown
+        self._applied: tuple[TrayView, str] | None = None    # what Windows shows now
+        self._user32 = None
+        self._menu_open = 0          # >0 while the right-click menu is on screen
         if icon_factory is None:
             import pystray
             icon_factory = pystray
@@ -938,6 +953,11 @@ class PystrayTrayApp:
         self._cli("report")
 
     def on_restart(self, _icon=None, _item=None) -> None:
+        # Menu callbacks run on the tray's message-loop thread: a restart can take
+        # up to a minute, and the icon must stay responsive meanwhile.
+        threading.Thread(target=self._restart, name="orbit-tray-restart", daemon=True).start()
+
+    def _restart(self) -> None:
         try:
             from orbit_platform import get_platform
             cmd = get_platform().service_host.restart_command(DAEMON_UNIT)
@@ -966,23 +986,101 @@ class PystrayTrayApp:
 
     # ── Updates ──────────────────────────────────────────────────────────────
 
+    # Win32 rule: the notification icon, its tooltip and its menu belong to
+    # pystray's message-loop thread, the one that handles hover and clicks.
+    # They used to be re-sent from the background loop every 10 s even when
+    # nothing had changed (destroying the HMENU/HICON Explorer was using), and
+    # a tick while the pointer rested on the icon froze the icon/tooltip.
+    # Now the background thread only computes the view; real changes are
+    # posted to the message-loop thread and applied there.
+
+    # The right-click menu is shown by a blocking TrackPopupMenuEx inside
+    # pystray's WM_NOTIFY handler, and Windows keeps delivering our posted
+    # messages while it is open: rebuilding the menu then destroyed the menu on
+    # screen (highlight stuck on one item, clicks ignored). So while the menu is
+    # open changes stay pending, and are applied as soon as it closes.
+
+    _WM_ORBIT_REFRESH = 0x8000 + 0x0B1      # WM_APP + n: "apply the pending view"
+    _WM_PYSTRAY_NOTIFY = 0x0400 + 11        # pystray's icon callback (WM_USER + 11)
+
+    def _hook_ui(self, handlers: dict) -> None:
+        """Install our handlers in pystray's message-loop table (once)."""
+        if self._WM_ORBIT_REFRESH in handlers:
+            return
+        handlers[self._WM_ORBIT_REFRESH] = lambda _w, _l: self._apply_pending()
+        original = handlers.get(self._WM_PYSTRAY_NOTIFY)
+        if original is None:
+            return
+
+        def on_notify(wparam, lparam):
+            self._menu_open += 1               # a right-click blocks in here while the menu shows
+            try:
+                return original(wparam, lparam)
+            finally:
+                self._menu_open -= 1
+                self._apply_pending()          # whatever changed meanwhile (mode click, status)
+        handlers[self._WM_PYSTRAY_NOTIFY] = on_notify
+
     def update(self) -> None:
+        """Compute the view (any thread); hand real changes to the UI thread."""
         try:
             st = self._reader.status
-            self.mode = OrbitTrayApp._current_mode(st.get("shadow"))
-            self.view = tray_view(st, self.mode)
+            mode = OrbitTrayApp._current_mode(st.get("shadow"))
+            new = (tray_view(st, mode), mode)
+            with self._view_lock:
+                if new == self._applied and self._pending is None:
+                    return                   # nothing changed: leave Windows alone
+                self._pending = new
+            if not self._post_to_ui():
+                self._apply_pending()        # no message loop yet (or not Windows)
+        except Exception as exc:
+            logger.exception("Error during update: %s", exc)
+
+    def _post_to_ui(self) -> bool:
+        """Ask pystray's message-loop thread to run _apply_pending (Windows only)."""
+        hwnd = getattr(self._icon, "_hwnd", None)
+        handlers = getattr(self._icon, "_message_handlers", None)
+        if sys.platform != "win32" or not hwnd or not isinstance(handlers, dict):
+            return False
+        if self._user32 is None:
+            import ctypes
+            from ctypes import wintypes
+            u32 = ctypes.WinDLL("user32")            # own instance: no shared argtypes
+            u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                         wintypes.WPARAM, wintypes.LPARAM]
+            u32.PostMessageW.restype = wintypes.BOOL
+            self._user32 = u32
+        self._hook_ui(handlers)
+        return bool(self._user32.PostMessageW(hwnd, self._WM_ORBIT_REFRESH, 0, 0))
+
+    def _apply_pending(self) -> None:
+        """Show the latest computed view: runs on the message-loop thread."""
+        if self._menu_open:
+            return                             # applied when the menu closes
+        with self._view_lock:
+            pending, self._pending = self._pending, None
+        if pending is None or pending == self._applied:
+            return
+        try:
+            self.view, self.mode = pending
             if self.view.icon != self._last_icon:
                 self._icon.icon = self._image(self.view.icon)
                 self._last_icon = self.view.icon
-            self._icon.title = self.view.tooltip[:127]      # Windows tooltip limit: 128 chars
+            title = self.view.tooltip[:127]          # Windows tooltip limit: 128 chars
+            if self._icon.title != title:
+                self._icon.title = title
             self._icon.update_menu()
+            self._applied = pending
         except Exception as exc:
-            logger.exception("Error during update: %s", exc)
+            logger.exception("Error while updating the tray icon: %s", exc)
 
     def _loop(self, icon) -> None:
         global _PYSTRAY_ICON
         icon.visible = True
         _PYSTRAY_ICON = icon
+        handlers = getattr(icon, "_message_handlers", None)
+        if sys.platform == "win32" and isinstance(handlers, dict):
+            self._hook_ui(handlers)
         self._reader._poll()
         while not self._stop.is_set():
             self.update()
