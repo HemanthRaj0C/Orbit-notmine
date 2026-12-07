@@ -13,9 +13,50 @@ from datetime import datetime
 from typing import Any
 
 # ── Colour codes ──────────────────────────────────────────────────────────────
-# Automatically disabled when not writing to a real terminal (pipes/redirection)
+# Automatically disabled when not writing to a real terminal (pipes/redirection),
+# when NO_COLOR is set (https://no-color.org), or on a Windows console that
+# cannot interpret ANSI escapes (it would print them literally as "←[1m").
 
-_IS_TTY = os.isatty(1)
+
+def _enable_windows_vt() -> bool:
+    """Turn on ANSI escape processing for this process's Windows console.
+
+    cmd.exe / classic conhost only interpret "\\033[…m" when the console mode
+    has ENABLE_VIRTUAL_TERMINAL_PROCESSING (Windows 10 1511+). Windows
+    Terminal sets it already; SetConsoleMode is then a harmless no-op.
+    Returns False when it can't be enabled (old Windows, not a console)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.GetStdHandle(-11)                  # STD_OUTPUT_HANDLE
+        mode = wintypes.DWORD()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+        if mode.value & ENABLE_VIRTUAL_TERMINAL_PROCESSING:
+            return True
+        return bool(kernel32.SetConsoleMode(
+            handle, mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING))
+    except Exception:
+        return False
+
+
+def _colour_supported() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    try:
+        if not os.isatty(1):
+            return False
+    except (OSError, ValueError):
+        return False
+    if os.name == "nt":
+        return _enable_windows_vt()
+    return True
+
+
+_IS_TTY = _colour_supported()
 
 
 def _c(code: str, text: str) -> str:
