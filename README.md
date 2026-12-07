@@ -26,6 +26,59 @@ cd /home/hemanth/Ccp_CSBS/powerlayer
 | `./run_local.sh benchmark` | A/B battery benchmark (must be on battery) | `sandbox.db` / `orbit.db` |
 | `./install.sh` | Install as systemd user service + `orbit` CLI | `orbit.db` |
 
+## Windows
+
+Windows 10/11, no administrator rights needed. Run everything in **PowerShell**
+(not `cmd.exe`: it can't run `.ps1` files) from the repository root. If
+script execution is blocked, use `powershell -ExecutionPolicy Bypass -File`
+in front of the script, as below.
+
+```powershell
+cd G:\CCP_CSBS\Orbit-notmine
+```
+
+### Installed (starts at every logon, restarts on crash)
+
+| Command | Action | Database |
+| :--- | :--- | :--- |
+| `powershell -ExecutionPolicy Bypass -File .\install.ps1` | Install for your user: `.venv`, "Orbit" + "Orbit Tray" logon tasks, `orbit` command on PATH; starts both in **shadow** mode | `orbit.db` |
+| `... .\install.ps1 -Live` | Same, daemon defaults to **live** mode | `orbit.db` |
+| `... .\install.ps1 -NoTray` | Install without the tray icon | `orbit.db` |
+| `... .\install.ps1 -Uninstall` | Stop gracefully, undo every restriction, remove tasks + `orbit` command (data stays in `%LOCALAPPDATA%\Orbit`) | — |
+
+After installing, open a **new** terminal and use `orbit status`, `orbit report`,
+`orbit history`, `orbit context`, `orbit explain <app>`, `orbit mode shadow|live`.
+Restart only the tray: `schtasks /end /tn "Orbit Tray"; schtasks /run /tn "Orbit Tray"`.
+
+### Development runner (no install; stops when you log off)
+
+`...` = `powershell -ExecutionPolicy Bypass -File`
+
+| Command | Action | Database |
+| :--- | :--- | :--- |
+| `... .\run_local.ps1 setup` | Create `.venv`, install requirements (+ dev) | — |
+| `... .\run_local.ps1 start` / `start -Live` | Start daemon (shadow by default) + tray in the background | `sandbox.db` |
+| `... .\run_local.ps1 stop` / `restart` | Stop gracefully (then undo leftovers) / stop + start | — |
+| `... .\run_local.ps1 restart-daemon` | Restart only the daemon (the "Orbit" task when installed) | — |
+| `... .\run_local.ps1 status` / `context` / `report` / `history` | CLI views | `sandbox.db` |
+| `... .\run_local.ps1 cleanup` | Undo restrictions a crashed daemon left behind | `sandbox.db` |
+| `... .\run_local.ps1 test [pytest args]` | Test suite at below-normal priority | temporary |
+
+Don't run the development runner while the installed Orbit is running: only one
+daemon may run at a time (named mutex), the second one is refused.
+
+**Live throttling** on Windows (EcoQoS "efficiency" + below-normal priority, never
+killing anything) also needs this in `config.yaml`, then a daemon restart:
+```yaml
+enforcer:
+  windows:
+    enabled: true
+```
+With it off, live mode runs as shadow (logs what it would do). Per-app network
+limiting and memory pressure are not available on Windows; `orbit context`
+lists every capability with the reason. Logs: `%LOCALAPPDATA%\Orbit\orbit.log`
+(tray: **View Logs**).
+
 ## Modes: shadow, live, pause
 
 * **Shadow** — Orbit decides and logs ("would throttle …") but changes nothing.
@@ -111,8 +164,8 @@ The adapters in `orbit_platform/linux/` only delegate; the logic stays in
 `storage/`, `core/config.py`, `context/focus.py` + `store.py`) imports nothing
 OS-specific; `tests/test_platform.py` enforces it. `orbit status` and
 `orbit context` show a **Capabilities** block (✓/✗, with the reason for every
-✗). `orbit_platform/windows/` is a stub until Group 4. On Windows the runtime
-directory will be `%LOCALAPPDATA%\Orbit` (`core/paths.py`).
+✗). `orbit_platform/windows/` is the Windows port (see [Windows](#windows));
+there the runtime directory is `%LOCALAPPDATA%\Orbit` (`core/paths.py`).
 
 ## First run on any distro
 
